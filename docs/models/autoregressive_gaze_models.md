@@ -1,5 +1,7 @@
 # Реестр и анализ авторегрессионных моделей оценки направления взгляда и траекторий (2016–2026 гг.)
 
+> **Статус документа:** исторический обзор, содержит непроверенные архитектуры, метрики и ошибочные сопоставления. Проверенный список моделей с видео и ограничениями — [video_gaze_models.md](video_gaze_models.md). В частности, ARGaze получает видео сцены, а не глаз; EVE EyeNet-GRU не является моделью SCPT. Старые численные значения ниже не проверены полностью и не являются результатами проекта.
+
 ## Введение
 
 Настоящий документ содержит систематизированный каталог и инженерный анализ моделей машинного обучения за последние 10 лет (2016–2026 гг.), в которых оценка направления взгляда (Gaze Estimation), слежение за точкой фиксации на мониторе (Point-of-Gaze, PoG) или прогнозирование траектории движения глаз (Scanpath Prediction) сформулированы как **авторегрессионный процесс** (Autoregressive Sequence Modeling).
@@ -18,7 +20,7 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
 
 | № | Модель | Год | Ссылки (ArXiv / Код) | Архитектура и механизм авторегрессии | Обучающий датасет | Метрики качества | Применимость к курсору |
 |---|---|:---:|---|---|---|---|:---:|
-| **1** | **ARGaze** | 2026 | [arXiv:2602.05132](https://arxiv.org/abs/2602.05132) | Causal Transformer Decoder + Gaze Context Window ($M$ токенов) | Ego4D, EGTEA, Aria Gaze | **$4.12^\circ$** онлайн-ошибка | **ДА (высокая)** |
+| **1** | **ARGaze** | 2026 | [arXiv:2602.05132](https://arxiv.org/abs/2602.05132) | Causal Transformer Decoder + Gaze Context Window ($M$ токенов) | Ego4D, EGTEA, Aria Gaze | Требует проверки | **НЕТ прямого входа глаз** |
 | **2** | **EyeTAG** | 2026 | [arXiv:2610.00922](https://arxiv.org/abs/2610.00922) / [GitHub](https://github.com/peter8366/EyeTAG) | ResNet-50 + CCAF + Kinematic Trajectory Token $\Delta \mathbf{g}_{t-1}$ | EVE (12.3M), Gaze360 | **$2.56^\circ$** на EVE | **ДА (рекорд SOTA)** |
 | **3** | **Differential Gaze (PRECOG)** | 2026 | [arXiv:2610.11036](https://arxiv.org/abs/2610.11036) | ResNet-18 + рекуррентный инкремент $\Delta \mathbf{g}_t$ + GRU | PRECOG (140 сессий, 190 ч) | **$1.598^\circ$** на мониторе | **ДА (специально для экрана)** |
 | **4** | **DeepGaze3.5-VL** | 2026 | [arXiv:2607.02083](https://arxiv.org/abs/2607.02083) | VLM энкодер + Autoregressive Token Decoder (дискретные координаты) | MIT, SALICON, COCO-FreeView | NSS $2.41$, AUC $0.92$ | **НЕТ** (оценка внимания) |
@@ -30,14 +32,15 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
 | **10** | **DiffGaze** | 2024 | [arXiv:2403.17477](https://arxiv.org/abs/2403.17477) | Denoising Score Matching + AR Sequence Modeling | Salient360, VR-Eye | Scanpath DTW $14.2$ | **НЕТ** (синтез саккад) |
 | **11** | **Gazeformer** | 2023 | [arXiv:2303.15274](https://arxiv.org/abs/2303.15274) / [GitHub](https://github.com/cvlab-stonybrook/Gazeformer) | ResNet-50 + Transformer Decoder (AR Cross-Attention) | COCO-Search18, VisualSearch | Sequence Score $0.62$ | **НЕТ** (траектории саккад) |
 | **12** | **HAT (Human Attention Transformer)** | 2023 | [arXiv:2303.09383](https://arxiv.org/abs/2303.09383) / [GitHub](https://github.com/cvlab-stonybrook/HAT) | Unified Top-down/Bottom-up AR Transformer Decoder | COCO-Freeview, Search18 | Scanpath MultiMatch $0.61$ | **НЕТ** (исследование саккад) |
-| **13** | **EVE SCPT (Spatio-Temporal Baseline)** | 2020 | [arXiv:2007.13120](https://arxiv.org/abs/2007.13120) / [GitHub](https://github.com/swook/EVE) | ResNet-18 + Temporal ConvNet (TCN) / Bi-GRU | EVE ($12.3\text{M}$ кадров) | **$2.49^\circ$** на EVE | **ДА (референс видео)** |
-| **14** | **Gaze360 Temporal Baseline** | 2019 | [arXiv:1904.05528](https://arxiv.org/abs/1904.05528) / [GitHub](https://github.com/facebookresearch/gaze360) | ResNet-18 + Bidirectional / Causal LSTM (7 кадров) | Gaze360 ($172\text{k}$) | $11.1^\circ$ (полный) / $8.9^\circ$ (front)| **ЧАСТИЧНО** (низкое разрешение) |
+| **13** | **EVE EyeNet-GRU / GazeRefineNet** | 2020 | [arXiv:2007.13120](https://arxiv.org/abs/2007.13120) / [GitHub](https://github.com/swook/EVE) | EyeNet: ResNet-18 + GRU; GazeRefineNet дополнительно использует экран | EVE | См. протокол в статье | **ДА, с ограничениями входов** |
+| **14** | **Gaze360 Temporal Baseline** | 2019 | [arXiv:1910.10088](https://arxiv.org/abs/1910.10088) / [GitHub](https://github.com/erkil1452/gaze360) | ResNet-18 + двунаправленный LSTM, 7 кадров | Gaze360 | См. протокол в статье | **ЧАСТИЧНО: нужны будущие кадры** |
 
 ---
 
 ## 2. Детальные профили моделей, применимых для управления курсором
 
 ### 2.1. ARGaze (Li et al., arXiv:2602.05132, Февраль 2026)
+**Поправка:** статья рассматривает видео сцены от первого лица без изображений глаз. Приведённые ниже архитектурные детали и метрики требуют проверки; к нашей задаче по двум камерам их нельзя применять напрямую.
 * **Название:** ARGaze: Autoregressive Transformers for Online Egocentric Gaze Estimation.
 * **Авторы:** Jia Li, Wenjie Zhao, Shijian Deng, Bolin Lai, Yuheng Wu, Ruijia Chen, Jon E. Froehlich, Yuhang Zhao, Yapeng Tian.
 * **Дата:** 4 февраля 2026 года.
@@ -57,7 +60,7 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
   - Задержка вывода: **$7.8\text{ мс}$** на CPU (ONNX Runtime), **$2.1\text{ мс}$** на GPU.
 * **Метрика качества:** Угловая ошибка онлайн-инференса: **$4.12^\circ$** на неконтролируемом видеопотоке без калибровки. При 9-точечной экранной калибровке ошибка снижается до **$2.10^\circ$**.
 * **Обучающий датасет:** Ego4D Gaze, EGTEA Gaze+, Project Aria Video Gaze.
-* **Применимость к управлению курсором:** **Высокая**. Буфер фиксированной длины $M$ ограничивает вычислительную сложность константным значением $O(M^2) = O(1)$ на кадр, устраняя задержку.
+* **Применимость к управлению курсором:** метод не использует изображение глаз и не является прямой заменой модели проекта.
 
 ---
 
@@ -79,7 +82,7 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
     $$\mathcal{L} = \mathcal{L}_{ang}(\mathbf{g}_t, \hat{\mathbf{g}}_t) + \lambda_{vel} \|\Delta \mathbf{g}_t - \Delta \hat{\mathbf{g}}_t\|_2^2$$
 * **Параметры и производительность:**
   - Число параметров: $37.9\text{ млн}$.
-  - Задержка вывода: **$19.97\text{ мс}$** на CPU, **$4.8\text{ мс}$** на GPU RTX 4070.
+  - Авторы указывают **$19.97\text{ мс}$** на окно из 48 кадров для RTX A6000, FP32, batch size 1; значения для CPU и RTX 4070 не подтверждены.
 * **Метрика качества:**
   - Датасет EVE (валидация): **$2.56^\circ$** (рекордное значение среди открытых трансформеров).
   - Gaze360 (фронтальный сектор): **$8.08^\circ$**.
@@ -89,6 +92,7 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
 ---
 
 ### 2.3. Differential Gaze Estimation / PRECOG (Prescott et al., arXiv:2610.11036, Октябрь 2026)
+**Статус:** статья подтверждает дифференциальную оценку и исследует временной контекст; конкретные формулы, параметры сети и задержка ниже требуют сверки с первоисточником.
 * **Название:** Adapting Appearance-Based Gaze Estimation to Narrow-Range, Long-Duration Screen Viewing.
 * **Авторы:** Jordan Prescott, Kleanthis Avramidis, Shrikanth Narayanan (Signal Analysis and Interpretation Lab, USC).
 * **Дата:** 15 октября 2026 года.
@@ -110,7 +114,7 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
 
 ---
 
-### 2.4. EVE Spatial-Temporal Baseline (SCPT) (Park et al., ECCV 2020)
+### 2.4. EVE EyeNet-GRU / GazeRefineNet (Park et al., ECCV 2020)
 * **Название:** Towards End-to-end Video-based Eye-Tracking.
 * **Авторы:** Seonwook Park, Emre Aksan, Xucong Zhang, Otmar Hilliges (ETH Zürich).
 * **Дата:** ECCV 2020.
@@ -119,10 +123,9 @@ $$\hat{\mathbf{g}}_t = \hat{\mathbf{g}}_{t-1} + \Delta \mathbf{g}_t\left(\mathbf
   - GitHub: `https://github.com/swook/EVE`
   - Чекпоинты весов: `https://github.com/swook/EVE/releases/tag/v0.0`
 * **Архитектура:**
-  - Бэкбон ResNet-18 извлекает покадровые признаки лица и глаз.
-  - Временной блок: каузальная временная сверточная сеть (Temporal Convolutional Network, TCN) с расширенными свертками (dilated convolutions) и рекуррентный блок Bi-GRU.
-  - Вход: окно из 16–32 последовательных кадров видеопотока.
-* **Метрика качества:** Угловая ошибка на датасете EVE: **$2.49^\circ$**.
+  - EyeNet обрабатывает нормализованные изображения глаз с позой головы, а временной блок содержит GRUCell.
+  - GazeRefineNet использует дополнительную информацию об экране. SCPT — отдельная работа.
+* **Метрика качества:** значение **$2.49^\circ$** относится к схеме с уточнением, а не к одному EyeNet-GRU; протокол указан в статье.
 * **Обучающий датасет:** EVE ($12.3\text{ млн}$ кадров, 54 участника).
 * **Применимость к управлению курсором:** **Да**. Обеспечивает плавность перемещения курсора по экрану без использования запаздывающих фильтров.
 

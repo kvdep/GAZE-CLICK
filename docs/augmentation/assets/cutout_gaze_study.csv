@@ -1,0 +1,8 @@
+Own Data Used,Pretrain,Augmentation,# Params,Error (cm)
+yes,-,-,"373,762",12.03
+no,yes,-,373.762,11.62
+yes,no,yes,"373,762",11.4
+yes,yes,-,"373,762",7.37
+yes,yes,yes,"373,762",6.02
+yes,yes,yes,"2 × 373,762",5.64
+yes + face detected,yes,yes,"373,762",3.98

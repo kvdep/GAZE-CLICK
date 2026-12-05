@@ -1,0 +1,31 @@
+source,method,dataset,metric,value
+Bao2022,ResNet18,ETH-XGaze→MPIIFaceGaze,angular_error_deg,8.20
+Bao2022,ResNet18,ETH-XGaze→EyeDiap,angular_error_deg,7.16
+Bao2022,ResNet18,Gaze360→MPIIFaceGaze,angular_error_deg,7.74
+Bao2022,ResNet18,Gaze360→EyeDiap,angular_error_deg,7.64
+Bao2022,Geometry+RAT,ETH-XGaze→MPIIFaceGaze,angular_error_deg,9.75
+Bao2022,Geometry+RAT,ETH-XGaze→EyeDiap,angular_error_deg,8.50
+Bao2022,Geometry+RAT,Gaze360→MPIIFaceGaze,angular_error_deg,7.88
+Bao2022,Geometry+RAT,Gaze360→EyeDiap,angular_error_deg,7.41
+Bao2022,Noise+RAT,ETH-XGaze→MPIIFaceGaze,angular_error_deg,8.70
+Bao2022,Noise+RAT,ETH-XGaze→EyeDiap,angular_error_deg,8.12
+Bao2022,Noise+RAT,Gaze360→MPIIFaceGaze,angular_error_deg,7.80
+Bao2022,Noise+RAT,Gaze360→EyeDiap,angular_error_deg,7.65
+Bao2022,Rotation+RAT,ETH-XGaze→MPIIFaceGaze,angular_error_deg,7.92
+Bao2022,Rotation+RAT,ETH-XGaze→EyeDiap,angular_error_deg,7.44
+Bao2022,Rotation+RAT,Gaze360→MPIIFaceGaze,angular_error_deg,7.60
+Bao2022,Rotation+RAT,Gaze360→EyeDiap,angular_error_deg,7.10
+Bao2022,Rotation+RUDA(ours),ETH-XGaze→MPIIFaceGaze,angular_error_deg,5.70
+Bao2022,Rotation+RUDA(ours),ETH-XGaze→EyeDiap,angular_error_deg,6.29
+Bao2022,Rotation+RUDA(ours),Gaze360→MPIIFaceGaze,angular_error_deg,6.20
+Bao2022,Rotation+RUDA(ours),Gaze360→EyeDiap,angular_error_deg,5.86
+Qin2022,Black,MPII-NV,angular_error_deg,26.0
+Qin2022,Black,XGazeF-NV,angular_error_deg,21.6
+Qin2022,+ Color (1:1),MPII-NV,angular_error_deg,17.8
+Qin2022,+ Color (1:1),XGazeF-NV,angular_error_deg,18.7
+Qin2022,+ Scene (1:1:3),MPII-NV,angular_error_deg,14.4
+Qin2022,+ Scene (1:1:3),XGazeF-NV,angular_error_deg,12.9
+Qin2022,+ Weak-light,MPII-NV,angular_error_deg,14.0
+Qin2022,+ Weak-light,XGazeF-NV,angular_error_deg,11.2
+Choi2021,Per-frame,UCF-101 20% labels,top1_percent,44.17
+Choi2021,Temporally-coherent,UCF-101 20% labels,top1_percent,53.37
