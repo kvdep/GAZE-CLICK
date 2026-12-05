@@ -65,6 +65,8 @@ class VideoAugmentationComparisonTests(unittest.TestCase):
             and "show_augmentation_lab(name, clip[:PREVIEW_FRAMES])" in "".join(cell.get("source", []))
         ]
         self.assertEqual(len(gallery_cells), 84)
+        self.assertTrue(all(cell.get("outputs", []) == [] for cell in gallery_cells))
+        self.assertTrue(all(cell.get("execution_count") is None for cell in gallery_cells))
         self.assertEqual(len(self.namespace["TUNABLE_PARAMS"]), 84)
 
     def test_additive_noise_enumerates_every_documented_category_pair(self):
