@@ -1,0 +1,103 @@
+import csv
+import json
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "video_gaze_peft_training.ipynb"
+
+
+def _read_csv(path):
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_each_video_registry_model_has_three_tiers_and_a_notebook_chapter():
+    registry = _read_csv(PROJECT_ROOT / "docs" / "models" / "video_model_registry.csv")
+    tiers = _read_csv(PROJECT_ROOT / "docs" / "models" / "video_training_tiers.csv")
+    registry_models = {row["model"] for row in registry}
+    tier_models = {row["model"] for row in tiers}
+    assert registry_models == tier_models
+
+    for model in registry_models:
+        model_tiers = {row["tier"] for row in tiers if row["model"] == model}
+        assert model_tiers == {"0", "1", "2"}
+
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    model_chapters = {}
+    for cell in notebook["cells"]:
+        if cell.get("cell_type") != "markdown":
+            continue
+        source = "".join(cell.get("source", []))
+        first_line = source.splitlines()[0] if source.splitlines() else ""
+        if first_line.startswith("### "):
+            model_chapters[first_line[4:].strip()] = source
+
+    assert set(model_chapters) == registry_models | {"EVE: какие видео читаются"}
+    for model in registry_models:
+        chapter = model_chapters[model]
+        for tier in ("0", "1", "2"):
+            assert f"| {tier} |" in chapter
+
+
+def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    notebook_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    required_sources = {
+        "EVE",
+        "SYNTHETIC_OWN_VIDEO",
+        "SYNTHETIC_OWN_STILL",
+        "MPIIFACEGAZE",
+        "COLUMBIAGAZE",
+        "GAZE360",
+        "RTGENE",
+    }
+    assert all(source in notebook_source for source in required_sources)
+
+    eve_training = (PROJECT_ROOT / "mvp" / "gaze_pipeline" / "eve_video_training.py").read_text(encoding="utf-8")
+    multisource = (PROJECT_ROOT / "mvp" / "gaze_pipeline" / "multisource_video_data.py").read_text(encoding="utf-8")
+    assert "def make_eve_dataset(" in eve_training
+    assert "class EVESequence" in eve_training
+    assert "class SyntheticOwnVideoDataset" in multisource
+    assert "class PhotoGazeDataset" in multisource
+    assert "RUN_TRAINING = False" in notebook_source
+
+
+def test_manual_augmentation_lab_writes_the_preset_used_by_training():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    training_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    augmentation_lab = json.loads(
+        (PROJECT_ROOT / "mvp" / "notebooks" / "aug" / "video_augmentation_lab.ipynb").read_text(encoding="utf-8")
+    )
+    final_cell = "".join(augmentation_lab["cells"][-1].get("source", []))
+    assert "augmentation_preset.json" in training_source
+    assert "augmentation_preset.json" in final_cell
+    assert "save_preset" in final_cell
+
+
+def test_eve_audit_notebook_has_an_executed_random_discarded_pair_preview():
+    audit = json.loads(
+        (PROJECT_ROOT / "mvp" / "notebooks" / "eve_data_audit.ipynb").read_text(encoding="utf-8")
+    )
+    cell = next(
+        cell
+        for cell in audit["cells"]
+        if cell.get("cell_type") == "code"
+        and "audit_timestamp_pairs" in "".join(cell.get("source", []))
+        and "Случайный проход" in "".join(cell.get("source", []))
+    )
+    source = "".join(cell["source"])
+    assert cell.get("execution_count") is not None
+    assert "np.random.default_rng().permutation" in source
+    assert "_eve_discard_cursor" in source
+    stream = "\n".join(
+        "".join(output.get("text", []))
+        for output in cell.get("outputs", [])
+        if output.get("output_type") == "stream"
+    )
+    assert "Случайный проход" in stream
+    assert "timestamp_right - timestamp_left" in stream
+    assert any(
+        output.get("output_type") == "display_data" and "image/png" in output.get("data", {})
+        for output in cell.get("outputs", [])
+    )

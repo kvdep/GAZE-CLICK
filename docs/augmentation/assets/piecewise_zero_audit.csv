@@ -1,0 +1,3 @@
+with_keypoints,status,output_h,output_w,error
+False,ok,1.0,2.0,
+True,error,,,AttributeError: 'NoneType' object has no attribute 'astype'

@@ -1,0 +1,3 @@
+[submodule "mvp/third_party/st_gaze"]
+	path = mvp/third_party/st_gaze
+	url = https://gitlab.kuleuven.be/u0172623/ST-Gaze.git

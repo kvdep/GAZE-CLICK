@@ -1,0 +1,9 @@
+augmentation,frame_index,seed,params
+RandomBrightnessContrast,45,42,"{""brightness_limit"": [-0.2, 0.2], ""contrast_limit"": [-0.2, 0.2], ""brightness_by_max"": true, ""ensure_safe_range"": false}"
+RandomGamma,45,42,"{""gamma_limit"": [80, 120]}"
+HueSaturationValue,45,42,"{""hue_shift_limit"": [-20, 20], ""sat_shift_limit"": [-30, 30], ""val_shift_limit"": [-20, 20]}"
+GaussianBlur,45,42,"{""blur_limit"": 0, ""sigma_limit"": [0.5, 3.0]}"
+MotionBlur,45,42,"{""blur_limit"": [3, 7], ""allow_shifted"": true, ""angle_range"": [0, 360], ""direction_range"": [-1.0, 1.0]}"
+GaussNoise,45,42,"{""std_range"": [0.2, 0.44], ""mean_range"": [0.0, 0.0], ""per_channel"": true, ""noise_scale_factor"": 1}"
+ImageCompression,45,42,"{""compression_type"": ""jpeg"", ""quality_range"": [99, 100]}"
+RandomShadow,45,42,"{""shadow_roi"": [0, 0.5, 1, 1], ""num_shadows_limit"": [1, 2], ""shadow_dimension"": 5, ""shadow_intensity_range"": [0.5, 0.5]}"

@@ -16,6 +16,50 @@ def pair_nearest(a, b):
     return np.where(np.abs(b[prev] - a) <= np.abs(b[j] - a), prev, j)
 
 
+def audit_timestamp_pairs(left_timestamps, right_timestamps, left_head_valid=None, right_head_valid=None):
+    """Return the exact nearest-pair decisions used by EVESequence."""
+    left = np.asarray(left_timestamps)
+    right = np.asarray(right_timestamps)
+    if len(left) < 2 or len(right) < 2:
+        raise ValueError("at least two timestamps per camera are required")
+
+    left_period = float(np.median(np.diff(left)))
+    right_period = float(np.median(np.diff(right)))
+    tolerance = 0.5 * min(left_period, right_period)
+    left_valid = np.ones(len(left), dtype=bool) if left_head_valid is None else np.asarray(left_head_valid, dtype=bool)
+    right_valid = np.ones(len(right), dtype=bool) if right_head_valid is None else np.asarray(right_head_valid, dtype=bool)
+    if left_valid.shape != left.shape or right_valid.shape != right.shape:
+        raise ValueError("head-validity arrays must match their camera timestamp arrays")
+
+    nearest = pair_nearest(left, right)
+    rows = []
+    last_right = -1
+    for left_index, right_index in enumerate(nearest):
+        right_index = int(right_index)
+        delta = int(right[right_index]) - int(left[left_index])
+        if abs(delta) > tolerance:
+            reason = "timestamp_delta_exceeds_tolerance"
+        elif right_index <= last_right:
+            reason = "right_frame_reused"
+        elif not (left_valid[left_index] and right_valid[right_index]):
+            reason = "invalid_head_pose"
+        else:
+            reason = "accepted"
+            last_right = right_index
+        rows.append({
+            "left_frame": int(left_index),
+            "right_frame": right_index,
+            "timestamp_left": int(left[left_index]),
+            "timestamp_right": int(right[right_index]),
+            "timestamp_delta": delta,
+            "absolute_delta": abs(delta),
+            "tolerance": tolerance,
+            "reason": reason,
+            "accepted": reason == "accepted",
+        })
+    return pd.DataFrame(rows)
+
+
 def project(P, xyz):
     p = P @ np.r_[xyz, 1.0]
     if p[2] <= 0 or not np.isfinite(p).all():

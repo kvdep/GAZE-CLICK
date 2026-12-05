@@ -5,7 +5,9 @@ The two cameras and two eyes are processed as four independent recurrent streams
 """
 from pathlib import Path
 import json
+import os
 import re
+import zipfile
 
 import cv2
 import h5py
@@ -16,8 +18,9 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset, ConcatDataset
 from torchvision.models.resnet import BasicBlock, ResNet
 
-from experiments.eve_geometry_audit import pair_nearest
+from experiments.eve_geometry_audit import audit_timestamp_pairs
 from .augmentation_selection import augment_eye_streams
+from .multisource_video_data import eve_normalized_to_camera_model_target
 
 
 class EyeNet(nn.Module):
@@ -31,11 +34,11 @@ class EyeNet(nn.Module):
         self.fc_to_pupil = nn.Sequential(nn.Linear(128,128), nn.SELU(inplace=True), nn.Linear(128,1), nn.ReLU(inplace=True))
 
     def forward(self, images, head_angles):
-        if images.ndim != 6 or images.shape[2:] != (4,3,128,128):
-            raise ValueError('images must be B,T,4,3,128,128')
+        if images.ndim != 6 or images.shape[3:] != (3,128,128) or images.shape[2] < 1:
+            raise ValueError('images must be B,T,S,3,128,128 with S >= 1')
         b,t,s = images.shape[:3]
         if head_angles.shape != (b,t,s,2):
-            raise ValueError('head_angles must be B,T,4,2')
+            raise ValueError('head_angles must be B,T,S,2')
         features = self.cnn_layers(images.reshape(-1,3,128,128)).reshape(b,t,s,128)
         features = self.fc_common(torch.cat([features,head_angles], dim=-1))
         state = None
@@ -75,6 +78,38 @@ def load_pretrained_with_adapter(weights, rank=8, alpha=8):
     return model
 
 
+def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None):
+    """Build EyeNet from scratch, ImageNet backbone, or author gaze weights."""
+    if tier not in (0,1,2):
+        raise ValueError('EyeNet tier must be 0, 1, or 2')
+    if tier==2:
+        if weights is None or not Path(weights).is_file():
+            raise FileNotFoundError('Tier 2 requires the verified author EyeNet checkpoint')
+        return load_pretrained_with_adapter(weights,rank,alpha)
+    model=EyeNet()
+    if tier==1:
+        from torchvision.models import ResNet18_Weights
+        directory=Path(backbone_dir) if backbone_dir is not None else Path(__file__).resolve().parents[1]/'models/weights/backbones'
+        directory.mkdir(parents=True,exist_ok=True)
+        state=torch.hub.load_state_dict_from_url(
+            ResNet18_Weights.DEFAULT.url,
+            model_dir=str(directory),
+            map_location='cpu',
+            check_hash=True,
+            progress=True,
+        )
+        target=model.cnn_layers.state_dict()
+        compatible={name:value for name,value in state.items()
+                    if name in target and target[name].shape==value.shape and not name.startswith('fc.')}
+        if not compatible:
+            raise ValueError('ImageNet ResNet-18 checkpoint has no compatible EyeNet backbone tensors')
+        model.cnn_layers.load_state_dict(compatible,strict=False)
+        model._backbone_tensors_loaded=len(compatible)
+    for parameter in model.parameters():
+        parameter.requires_grad_(True)
+    return model
+
+
 def pitchyaw_to_vector(a):
     pitch, yaw = a[...,0], a[...,1]
     return torch.stack((torch.cos(pitch)*torch.sin(yaw), torch.sin(pitch), torch.cos(pitch)*torch.cos(yaw)),dim=-1)
@@ -91,7 +126,7 @@ def gaze_loss(prediction, target, valid):
 
 class EVESequence(Dataset):
     """Paired webcam eye videos and EVE normalised head/gaze annotations."""
-    def __init__(self, folder, length=4, stride=1, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5):
+    def __init__(self, folder, length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None):
         self.folder=Path(folder)
         if length < 1 or stride < 1:
             raise ValueError('length and stride must be positive')
@@ -99,6 +134,16 @@ class EVESequence(Dataset):
             raise ValueError('max_gap_periods must be at least one')
         self.length=length
         self.include_faces=include_faces
+        if image_source not in ('eve_eyes','mediapipe_raw'):
+            raise ValueError("image_source must be 'eve_eyes' or 'mediapipe_raw'")
+        if image_source=='mediapipe_raw' and eye_extractor is None:
+            raise ValueError('mediapipe_raw requires the same EyeLandmarker extractor used by inference')
+        if image_source=='mediapipe_raw' and raw_cache_dir is None:
+            raise ValueError('mediapipe_raw requires an explicit D: drive raw_cache_dir')
+        self.image_source=image_source
+        self.eye_extractor=eye_extractor
+        self.eve_zip=Path(eve_zip) if eve_zip is not None else None
+        self.raw_cache_dir=Path(raw_cache_dir) if raw_cache_dir is not None else None
         self.augmentation_configs=augmentation_configs
         self.max_augmentations=max_augmentations
         self.random=np.random.default_rng(seed)
@@ -107,7 +152,7 @@ class EVESequence(Dataset):
             values={}
             with h5py.File(self.folder / f'{camera}.h5','r') as h:
                 for eye in ('left','right'):
-                    for suffix in ('h','g_tobii'):
+                    for suffix in ('h','g_tobii','R'):
                         key=f'{eye}_{suffix}'
                         values[key]=h[key]['data'][:]
                         values[key+'_valid']=h[key]['validity'][:].astype(bool)
@@ -116,26 +161,29 @@ class EVESequence(Dataset):
                 raise ValueError('timestamps cannot be converted exactly to int64')
             values['timestamps']=timestamps.astype(np.int64)
             values['video']=self.folder/f'{camera}_eyes.mp4'
-            if not values['video'].is_file():
+            if image_source=='eve_eyes' and not values['video'].is_file():
                 raise FileNotFoundError(values['video'])
+            values['raw_video']=self.folder/f'{camera}.mp4'
             values['face_video']=self.folder/f'{camera}_face.mp4'
-            if include_faces and not values['face_video'].is_file():
+            if include_faces and image_source=='eve_eyes' and not values['face_video'].is_file():
                 raise FileNotFoundError(values['face_video'])
             self.cameras.append(values)
         left,right=self.cameras
-        pairs=pair_nearest(left['timestamps'],right['timestamps'])
         periods=[np.median(np.diff(c['timestamps'])) for c in self.cameras]
-        tol=0.5*min(periods)
         max_gap=max_gap_periods*max(periods)
+        head_valid=[]
+        for camera in self.cameras:
+            valid=np.ones(len(camera['timestamps']),dtype=bool)
+            for eye in ('left','right'):
+                valid &= camera[f'{eye}_h_valid'] & np.isfinite(camera[f'{eye}_h']).all(axis=1)
+            head_valid.append(valid)
+        self.pair_audit=audit_timestamp_pairs(
+            left['timestamps'],right['timestamps'],head_valid[0],head_valid[1]
+        )
         available=[]
-        last_right=-1
-        for i,j in enumerate(pairs):
-            if abs(int(left['timestamps'][i])-int(right['timestamps'][j])) > tol: continue
-            if j <= last_right: continue
-            if not all(c[f'{e}_h_valid'][n] and np.isfinite(c[f'{e}_h'][n]).all()
-                       for c,n in ((left,i),(right,j)) for e in ('left','right')): continue
-            available.append((i,int(j)))
-            last_right=int(j)
+        for row in self.pair_audit.itertuples(index=False):
+            if row.accepted:
+                available.append((row.left_frame,row.right_frame))
         self.windows=[]
         previous_start=None
         for k in range(len(available)-length+1):
@@ -150,35 +198,90 @@ class EVESequence(Dataset):
         if not self.windows:
             raise ValueError('no synchronized windows with valid head pose and at least one valid gaze label')
 
+    def _raw_video_path(self,camera_index):
+        camera_name=('webcam_l','webcam_r')[camera_index]
+        local=self.folder/f'{camera_name}.mp4'
+        if local.is_file():
+            return local
+        if self.eve_zip is None or not self.eve_zip.is_file():
+            raise FileNotFoundError(f'raw EVE video is absent; provide the EVE ZIP: {local}')
+        root=next((parent for parent in self.folder.parents if parent.name=='EVE_NORMALIZED_STEREO'),None)
+        if root is None:
+            raise ValueError('folder must be under EVE_NORMALIZED_STEREO when reading raw video from the EVE ZIP')
+        relative=self.folder.relative_to(root)
+        output=self.raw_cache_dir/relative/f'{camera_name}.mp4'
+        if output.is_file():
+            return output
+        member=(Path('eve_dataset')/relative/camera_name).as_posix()+'.mp4'
+        output.parent.mkdir(parents=True,exist_ok=True)
+        temporary=output.with_suffix(output.suffix+'.partial')
+        try:
+            with zipfile.ZipFile(self.eve_zip) as archive:
+                info=archive.getinfo(member)
+                with archive.open(info) as source, temporary.open('wb') as destination:
+                    while True:
+                        block=source.read(1024*1024)
+                        if not block: break
+                        destination.write(block)
+            if temporary.stat().st_size!=info.file_size:
+                raise IOError(f'incomplete EVE raw video extraction: {member}')
+            os.replace(temporary,output)
+        finally:
+            if temporary.exists(): temporary.unlink()
+        return output
+
     def __len__(self):
         return len(self.windows)
 
     def __getitem__(self,index):
-        images=[]; faces=[]; angles=[]; targets=[]; valid=[]
-        caps=[cv2.VideoCapture(str(c['video'])) for c in self.cameras]
-        face_caps=[cv2.VideoCapture(str(c['face_video'])) for c in self.cameras] if self.include_faces else []
+        images=[]; faces=[]; angles=[]; targets=[]; valid=[]; masks=[]
+        video_paths=([self._raw_video_path(i) for i in range(2)] if self.image_source=='mediapipe_raw'
+                     else [camera['video'] for camera in self.cameras])
+        caps=[cv2.VideoCapture(str(path)) for path in video_paths]
+        face_caps=[cv2.VideoCapture(str(c['face_video'])) for c in self.cameras] if self.include_faces and self.image_source=='eve_eyes' else []
         try:
             if not all(c.isOpened() for c in caps+face_caps):
-                raise ValueError('cannot open EVE eye or face video')
+                raise ValueError('cannot open the configured EVE raw, eye, or face video')
             for pair in self.windows[index]:
-                frame_images=[]; frame_faces=[]; frame_head=[]; frame_target=[]; frame_valid=[]
+                frame_images=[]; frame_faces=[]; frame_head=[]; frame_target=[]; frame_valid=[]; frame_masks=[]
                 for camera_index,(camera,cap,frame_id) in enumerate(zip(self.cameras,caps,pair)):
                     cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
                     ok,frame=cap.read()
                     if not ok: raise ValueError(f'cannot read frame {frame_id}')
-                    frame=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
-                    frame=cv2.resize(frame,(256,128),interpolation=cv2.INTER_LINEAR)
-                    if self.include_faces:
+                    if self.image_source=='mediapipe_raw':
+                        view=self.eye_extractor(frame)
+                        if view['head_angles_rad'] is None:
+                            raise ValueError('MediaPipe FaceLandmarker did not return head pose')
+                        frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
+                        frame_masks.extend([view['masks'][e] for e in range(2)])
+                        frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
+                        if self.include_faces: frame_faces.append(view['face_patch'])
+                    else:
+                        frame=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+                        frame=cv2.resize(frame,(256,128),interpolation=cv2.INTER_LINEAR)
+                    if self.include_faces and self.image_source=='eve_eyes':
                         face_caps[camera_index].set(cv2.CAP_PROP_POS_FRAMES,frame_id)
                         ok,face=face_caps[camera_index].read()
                         if not ok: raise ValueError(f'cannot read face frame {frame_id}')
                         frame_faces.append(cv2.resize(cv2.cvtColor(face,cv2.COLOR_BGR2RGB),(128,128),interpolation=cv2.INTER_LINEAR))
-                    for eye,patch in (('left',frame[:,128:]),('right',frame[:,:128])):
-                        frame_images.append(patch)
-                        frame_head.append(camera[f'{eye}_h'][frame_id])
-                        frame_target.append(camera[f'{eye}_g_tobii'][frame_id])
-                        frame_valid.append(camera[f'{eye}_g_tobii_valid'][frame_id])
-                images.append(frame_images);faces.append(frame_faces);angles.append(frame_head);targets.append(frame_target);valid.append(frame_valid)
+                    if self.image_source=='eve_eyes':
+                        for eye,patch in (('left',frame[:,128:]),('right',frame[:,:128])):
+                            frame_images.append(patch)
+                            frame_head.append(camera[f'{eye}_h'][frame_id])
+                    for eye in ('left','right'):
+                        gaze_valid=bool(camera[f'{eye}_g_tobii_valid'][frame_id])
+                        if self.image_source=='mediapipe_raw':
+                            gaze_valid=gaze_valid and bool(camera[f'{eye}_R_valid'][frame_id])
+                            if gaze_valid:
+                                gaze_target=eve_normalized_to_camera_model_target(
+                                    camera[f'{eye}_g_tobii'][frame_id],camera[f'{eye}_R'][frame_id])
+                            else:
+                                gaze_target=np.full(2,np.nan,dtype=np.float32)
+                        else:
+                            gaze_target=camera[f'{eye}_g_tobii'][frame_id]
+                        frame_target.append(gaze_target)
+                        frame_valid.append(gaze_valid)
+                images.append(frame_images);faces.append(frame_faces);angles.append(frame_head);targets.append(frame_target);valid.append(frame_valid);masks.append(frame_masks)
         finally:
             for cap in caps+face_caps: cap.release()
         images=np.asarray(images,dtype=np.uint8)
@@ -200,33 +303,36 @@ class EVESequence(Dataset):
                 'recording':str(self.folder)}
         if self.include_faces:
             result['faces']=torch.from_numpy(images[:,4:])
+        if self.image_source=='mediapipe_raw':
+            result['masks']=torch.from_numpy(np.asarray(masks,dtype=np.uint8))
         return result
 
 
-def make_eve_dataset(root, split='train', length=4, stride=1, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5):
+def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None):
     """Open a single recording or collect complete recordings under split subjects."""
     root=Path(root)
     arguments={'length':length,'stride':stride,'augmentation_configs':augmentation_configs,
-               'max_augmentations':max_augmentations,'seed':seed,'include_faces':include_faces,'max_gap_periods':max_gap_periods}
+               'max_augmentations':max_augmentations,'seed':seed,'include_faces':include_faces,'max_gap_periods':max_gap_periods,
+               'image_source':image_source,'eye_extractor':eye_extractor,'eve_zip':eve_zip,'raw_cache_dir':raw_cache_dir}
     if (root/'webcam_l.h5').is_file():
         if split=='train' and root.parent.name.startswith(('val','test')):
             raise ValueError('refusing to use a validation or test subject for training')
         if split=='val' and not re.fullmatch(r'val\d+',root.parent.name):
             raise ValueError('validation recording must be inside a val subject folder')
         return EVESequence(root,**arguments)
-    if split not in ('train','val'):
-        raise ValueError('split must be train or val')
+    if split not in ('train','val','test'):
+        raise ValueError('split must be train, val, or test')
     if root.name=='EVE_NORMALIZED_STEREO':
         report=Path(__file__).resolve().parents[1]/'experiments/eve_extract/logs/train.log'
         if not report.is_file() or 'finished files=' not in report.read_text(encoding='utf-8'):
             raise RuntimeError('EVE extraction is still running or did not finish; inspect mvp/experiments/eve_extract/logs/train.log')
-        if include_faces:
+    if include_faces and image_source=='eve_eyes':
             face_report=Path(__file__).resolve().parents[1]/'experiments/eve_extract_faces/logs/train.log'
             if not face_report.is_file() or 'finished files=' not in face_report.read_text(encoding='utf-8'):
                 raise RuntimeError('EVE face extraction is still running or did not finish')
-    required=('webcam_l.h5','webcam_r.h5','webcam_l_eyes.mp4','webcam_r_eyes.mp4',
-              'webcam_l.timestamps.txt','webcam_r.timestamps.txt')
-    if include_faces: required+=('webcam_l_face.mp4','webcam_r_face.mp4')
+    required=('webcam_l.h5','webcam_r.h5','webcam_l.timestamps.txt','webcam_r.timestamps.txt')
+    if image_source=='eve_eyes': required+=('webcam_l_eyes.mp4','webcam_r_eyes.mp4')
+    if include_faces and image_source=='eve_eyes': required+=('webcam_l_face.mp4','webcam_r_face.mp4')
     folders=sorted(p for p in root.glob(f'{split}[0-9][0-9]/*') if p.is_dir())
     datasets=[]
     index_report=[]

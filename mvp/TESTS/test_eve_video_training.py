@@ -5,11 +5,16 @@ from pathlib import Path
 import pytest
 import torch
 import csv
+import numpy as np
 from torch.utils.data import DataLoader
 
 MVP=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(MVP))
 from gaze_pipeline.eve_video_training import EVESequence, EyeNet, gaze_loss, load_pretrained_with_adapter, make_eve_dataset
+from gaze_pipeline.multisource_video_data import (
+    eve_normalized_to_camera_model_target,
+    synthetic_camera_angles_to_model,
+)
 
 DATA=Path(r'D:\Programs\AGENTIC\scratch\eve_inspect\sample')
 WEIGHTS=MVP/'models/weights/eve/eve_eyenet_GRU.pt'
@@ -24,6 +29,71 @@ def test_loss_uses_only_valid_targets():
     valid=torch.tensor([[[True,False]]])
     assert torch.isfinite(gaze_loss(prediction,target,valid))
     with pytest.raises(ValueError): gaze_loss(prediction,target,torch.zeros_like(valid))
+
+
+def test_synthetic_target_conversion_reverses_camera_ray():
+    pitch_deg=np.array([-28.0,0.0,36.0])
+    yaw_deg=np.array([-72.0,41.0,133.0])
+    converted=synthetic_camera_angles_to_model(pitch_deg,yaw_deg)
+    pitch=np.deg2rad(pitch_deg)
+    yaw=np.deg2rad(yaw_deg)
+    physical=np.stack((np.cos(pitch)*np.sin(yaw),-np.sin(pitch),np.cos(pitch)*np.cos(yaw)),axis=-1)
+    model=np.stack((np.cos(converted[:,0])*np.sin(converted[:,1]),
+                    np.sin(converted[:,0]),
+                    np.cos(converted[:,0])*np.cos(converted[:,1])),axis=-1)
+    np.testing.assert_allclose(model,-physical,atol=1e-6)
+
+
+def test_eve_target_conversion_applies_inverse_normalization_rotation():
+    angles=np.array([0.21,-0.43],dtype=np.float64)
+    angle=0.37
+    rotation=np.array([[np.cos(angle),-np.sin(angle),0.0],
+                       [np.sin(angle), np.cos(angle),0.0],
+                       [0.0,0.0,1.0]],dtype=np.float64)
+    converted=eve_normalized_to_camera_model_target(angles,rotation)
+    normalized=np.array([np.cos(angles[0])*np.sin(angles[1]),
+                         -np.sin(angles[0]),
+                         np.cos(angles[0])*np.cos(angles[1])])
+    expected=rotation.T@normalized
+    decoded=np.array([np.cos(converted[0])*np.sin(converted[1]),
+                      np.sin(converted[0]),
+                      np.cos(converted[0])*np.cos(converted[1])])
+    np.testing.assert_allclose(decoded,expected,atol=1e-6)
+
+
+def test_mixed_epoch_uses_configured_optimizer_update_quotas(tmp_path):
+    from gaze_pipeline.train_eve_peft import train_mixed_epoch
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias=torch.nn.Parameter(torch.zeros(2))
+
+        def forward(self,images,head_angles):
+            return self.bias.expand(*images.shape[:3],2)
+
+    def make_batch(source):
+        return {
+            'images':torch.zeros(1,2,3,128,128),
+            'head_angles':torch.zeros(1,2,2),
+            'targets':torch.zeros(1,2,2),
+            'valid':torch.ones(1,2,dtype=torch.bool),
+            'source':source,
+            'recording':source,
+            'augmentation_seed':0,
+            'augmentation_names':'',
+        }
+
+    model=TinyModel()
+    optimizer=torch.optim.SGD(model.parameters(),lr=0.01)
+    loaders={
+        'EVE':DataLoader([make_batch('EVE')],batch_size=1),
+        'MPIIGaze':DataLoader([make_batch('MPIIGaze')],batch_size=1),
+    }
+    result=train_mixed_epoch(model,loaders,optimizer,torch.device('cpu'),0,
+                             tmp_path/'steps.csv',{'EVE':0.75,'MPIIGaze':0.25},
+                             steps=4,accumulation_steps=2,seed=13)
+    assert result=={'optimizer_steps':4,'source_updates':{'EVE':3,'MPIIGaze':1}}
 
 
 @pytest.mark.skipif(not DATA.exists() or not WEIGHTS.exists(),reason='real EVE sample or checkpoint unavailable')

@@ -16,7 +16,7 @@ from mediapipe.tasks.python import vision
 from eye_measurements import relative_iris
 
 ROOT = Path(__file__).resolve().parents[3]
-NOTEBOOK = ROOT / 'mvp/notebooks/video_augmentation_lab.ipynb'
+NOTEBOOK = ROOT / 'mvp/notebooks/aug/video_augmentation_lab.ipynb'
 DATA = Path(r'D:\Programs\AGENTIC\scratch\eve_inspect\sample\webcam_l.mp4')
 LANDMARKER = ROOT / 'DATA/SYNTHETIC_OWN/models/face_landmarker.task'
 ASSETS = ROOT / 'docs/augmentation/assets'

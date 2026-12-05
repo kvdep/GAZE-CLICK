@@ -1,9 +1,11 @@
 """Shared training routine for the EVE notebook and command line."""
 import argparse
 import csv
+import itertools
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -12,41 +14,160 @@ from .augmentation_selection import load_preset
 from .training_logging import log_event
 
 
-def train_epoch(model, loader, optimizer, device, epoch, output_csv, max_batches=None):
+def train_epoch(model, loader, optimizer, device, epoch, output_csv, max_batches=None, accumulation_steps=1):
+    if accumulation_steps < 1:
+        raise ValueError('accumulation_steps must be positive')
     model.train()
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     new_file = not output_csv.exists()
     count = 0
     with output_csv.open('a', newline='', encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=['epoch','batch','loss','valid_labels','augmentation_seeds','augmentation_names','recordings'])
+        writer=csv.DictWriter(f,fieldnames=['epoch','batch','source','loss','valid_labels','micro_batches','augmentation_seeds','augmentation_names','recordings'])
         if new_file: writer.writeheader()
-        for index,batch in enumerate(loader):
-            if max_batches is not None and index >= max_batches: break
-            images=batch['images'].to(device)
-            head=batch['head_angles'].to(device)
-            targets=batch['targets'].to(device)
-            valid=batch['valid'].to(device)
+        iterator=iter(loader)
+        index=0
+        while max_batches is None or index<max_batches:
+            group=list(itertools.islice(iterator,accumulation_steps))
+            if not group:
+                break
+            batch=group[0]
+            valid_counts=[]
+            for item in group:
+                target=item['targets']
+                mask=item['valid'].bool() & torch.isfinite(target).all(dim=-1)
+                valid_counts.append(int(mask.sum().item()))
+            total_valid=sum(valid_counts)
+            if total_valid==0:
+                raise ValueError('gradient-accumulation group has no valid gaze labels')
             optimizer.zero_grad(set_to_none=True)
-            faces=batch['faces'].to(device) if 'faces' in batch else None
-            prediction=model(images,head,faces) if faces is not None else model(images,head)
-            if not torch.isfinite(prediction).all(): raise ValueError('non-finite prediction')
-            loss=gaze_loss(prediction,targets,valid)
-            if not torch.isfinite(loss): raise ValueError('non-finite loss')
-            loss.backward()
+            weighted_loss=0.0
+            for item,valid_count in zip(group,valid_counts):
+                if valid_count==0:
+                    continue
+                images=item['images'].to(device)
+                head=item['head_angles'].to(device)
+                targets=item['targets'].to(device)
+                valid=item['valid'].to(device)
+                faces=item['faces'].to(device) if 'faces' in item else None
+                prediction=model(images,head,faces) if faces is not None else model(images,head)
+                if not torch.isfinite(prediction).all(): raise ValueError('non-finite prediction')
+                loss=gaze_loss(prediction,targets,valid)
+                if not torch.isfinite(loss): raise ValueError('non-finite loss')
+                (loss*(valid_count/total_valid)).backward()
+                weighted_loss+=float(loss.detach().item())*(valid_count/total_valid)
             optimizer.step()
-            writer.writerow({'epoch':epoch,'batch':index,'loss':loss.detach().item(),
-                             'valid_labels':int((valid & torch.isfinite(targets).all(-1)).sum().item()),
-                             'augmentation_seeds':batch['augmentation_seed'].tolist(),
-                             'augmentation_names':list(batch['augmentation_names']),'recordings':list(batch['recording'])})
+            writer.writerow({'epoch':epoch,'batch':index,'source':batch.get('source','EVE'),
+                             'loss':weighted_loss,'valid_labels':total_valid,'micro_batches':len(group),
+                             'augmentation_seeds':batch.get('augmentation_seed',[]),
+                             'augmentation_names':batch.get('augmentation_names',[]),
+                             'recordings':batch.get('recording',[])})
             f.flush()
-            log_event(output_csv.parent,'train_eve_peft',f'epoch={epoch} batch={index} loss={loss.detach().item()}')
+            log_event(output_csv.parent,'train_eve_peft',f'epoch={epoch} batch={index} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
             count += 1
+            index+=1
     return count
 
 
+def build_source_schedule(source_mix, steps, seed=42):
+    """Return a deterministic shuffled source schedule and exact integer quotas."""
+    if not source_mix:
+        raise ValueError('source_mix must be non-empty')
+    if steps < 1:
+        raise ValueError('steps must be positive')
+    source_names=list(source_mix)
+    weights=torch.tensor([float(source_mix[name]) for name in source_names],dtype=torch.float64)
+    if not torch.isfinite(weights).all() or (weights<=0).any():
+        raise ValueError('source_mix weights must be finite and positive')
+    weights=weights/weights.sum()
+    raw=weights*steps
+    quotas=torch.floor(raw).to(torch.int64)
+    remainder=steps-int(quotas.sum())
+    if remainder:
+        priority=torch.argsort(raw-quotas.to(torch.float64),descending=True)
+        quotas[priority[:remainder]]+=1
+    schedule=[name for name,quota in zip(source_names,quotas.tolist()) for _ in range(quota)]
+    np.random.default_rng(seed).shuffle(schedule)
+    return schedule,{name:schedule.count(name) for name in source_names}
+
+
+def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
+                      source_mix, steps, accumulation_steps=1, seed=42, use_faces=False):
+    """Train one optimizer epoch from separate source loaders with exact source quotas."""
+    if not loaders or set(loaders) != set(source_mix):
+        raise ValueError('loaders and source_mix must contain the same non-empty source names')
+    if accumulation_steps < 1:
+        raise ValueError('accumulation_steps must be positive')
+    schedule,source_updates=build_source_schedule(source_mix,steps,seed+epoch)
+    iterators={name:iter(loader) for name,loader in loaders.items()}
+
+    model.train()
+    output_csv=Path(output_csv)
+    output_csv.parent.mkdir(parents=True,exist_ok=True)
+    new_file=not output_csv.exists()
+    count=0
+    with output_csv.open('a',newline='',encoding='utf-8') as f:
+        writer=csv.DictWriter(f,fieldnames=['epoch','batch','source','loss','valid_labels','micro_batches','augmentation_seeds','augmentation_names','recordings'])
+        if new_file: writer.writeheader()
+        for update_index,source in enumerate(schedule):
+            group=[]
+            for _ in range(accumulation_steps):
+                try:
+                    batch=next(iterators[source])
+                except StopIteration:
+                    iterators[source]=iter(loaders[source])
+                    try:
+                        batch=next(iterators[source])
+                    except StopIteration as exc:
+                        raise ValueError(f'{source} loader is empty') from exc
+                group.append(batch)
+            valid_counts=[]
+            for batch in group:
+                target=batch['targets']
+                valid=batch['valid'].bool() & torch.isfinite(target).all(dim=-1)
+                valid_counts.append(int(valid.sum().item()))
+            total_valid=sum(valid_counts)
+            if total_valid==0:
+                raise ValueError(f'{source} accumulation group has no valid gaze labels')
+
+            optimizer.zero_grad(set_to_none=True)
+            weighted_loss=0.0
+            for batch,valid_count in zip(group,valid_counts):
+                if valid_count==0:
+                    continue
+                images=batch['images'].to(device)
+                head=batch['head_angles'].to(device)
+                targets=batch['targets'].to(device)
+                valid=batch['valid'].to(device)
+                faces=batch['faces'].to(device) if use_faces else None
+                if use_faces and faces is None:
+                    raise ValueError(f'{source} batch lacks face crops required by this model')
+                prediction=model(images,head,faces) if use_faces else model(images,head)
+                if not torch.isfinite(prediction).all():
+                    raise ValueError(f'{source} model output contains non-finite values')
+                loss=gaze_loss(prediction,targets,valid)
+                if not torch.isfinite(loss):
+                    raise ValueError(f'{source} loss contains non-finite values')
+                fraction=valid_count/total_valid
+                (loss*fraction).backward()
+                weighted_loss+=float(loss.detach().item())*fraction
+            optimizer.step()
+            writer.writerow({
+                'epoch':epoch,'batch':update_index,'source':source,'loss':weighted_loss,
+                'valid_labels':total_valid,'micro_batches':len(group),
+                'augmentation_seeds':repr([batch.get('augmentation_seed') for batch in group]),
+                'augmentation_names':repr([batch.get('augmentation_names') for batch in group]),
+                'recordings':repr([batch.get('recording') for batch in group]),
+            })
+            f.flush()
+            log_event(output_csv.parent,'train_multisource',
+                      f'epoch={epoch} batch={update_index} source={source} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
+            count+=1
+    return {'optimizer_steps':count,'source_updates':source_updates}
+
+
 @torch.no_grad()
-def evaluate(model, loader, device, output_csv, max_batches=None):
+def evaluate(model, loader, device, output_csv, max_batches=None, use_faces=False):
     """Record each valid prediction and its angular error on held-out participants."""
     model.eval()
     output_csv=Path(output_csv)
@@ -62,8 +183,10 @@ def evaluate(model, loader, device, output_csv, max_batches=None):
             images=batch['images'].to(device)
             head=batch['head_angles'].to(device)
             targets=batch['targets'].to(device)
-            faces=batch['faces'].to(device) if 'faces' in batch else None
-            prediction=model(images,head,faces) if faces is not None else model(images,head)
+            faces=batch['faces'].to(device) if use_faces else None
+            if use_faces and faces is None:
+                raise ValueError('validation batch lacks face crops required by this model')
+            prediction=model(images,head,faces) if use_faces else model(images,head)
             valid=batch['valid'].to(device) & torch.isfinite(targets).all(dim=-1)
             pv=pitchyaw_to_vector(prediction)
             tv=pitchyaw_to_vector(targets)

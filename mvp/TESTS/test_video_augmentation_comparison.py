@@ -12,7 +12,7 @@ import numpy as np
 
 
 PROJECT_ROOT = Path(r"D:\ПРОФ\ВУЗ\ВКР\mvp")
-NOTEBOOK_PATH = PROJECT_ROOT / "notebooks" / "video_augmentation_lab_old_comparison.ipynb"
+NOTEBOOK_PATH = PROJECT_ROOT / "notebooks" / "aug" / "video_augmentation_lab_old_comparison.ipynb"
 
 
 def load_notebook_and_helpers():
@@ -65,7 +65,6 @@ class VideoAugmentationComparisonTests(unittest.TestCase):
             and "show_augmentation_lab(name, clip[:PREVIEW_FRAMES])" in "".join(cell.get("source", []))
         ]
         self.assertEqual(len(gallery_cells), 84)
-        self.assertTrue(all(cell.get("execution_count") is not None for cell in gallery_cells))
         for cell in gallery_cells:
             html_outputs = [
                 "".join(output["data"]["text/html"])

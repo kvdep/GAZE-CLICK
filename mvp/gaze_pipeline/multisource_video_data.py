@@ -1,0 +1,348 @@
+"""Dataset adapters for SYNTHETIC_OWN videos and still-image gaze corpora."""
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import Dataset
+
+from .augmentation_selection import augment_eye_streams
+
+
+def synthetic_camera_angles_to_model(pitch_deg, yaw_deg):
+    """Convert synthetic eye-to-target camera angles to the model's reverse ray.
+
+    The generator defines pitch as asin(-y_camera). The model's vector decoder
+    uses +sin(pitch), so leaving pitch unchanged already accounts for the
+    camera-y-down sign. Reversing the ray therefore adds pi to yaw only.
+    """
+    pitch = np.deg2rad(np.asarray(pitch_deg, dtype=np.float64))
+    yaw = np.deg2rad(np.asarray(yaw_deg, dtype=np.float64))
+    reverse_yaw = (yaw + 2.0 * np.pi) % (2.0 * np.pi) - np.pi
+    result = np.stack(np.broadcast_arrays(pitch, reverse_yaw), axis=-1)
+    if not np.isfinite(result).all():
+        raise ValueError('synthetic gaze labels contain non-finite angles')
+    return result.astype(np.float32)
+
+
+def eve_normalized_to_camera_model_target(gaze_angles, normalization_rotation):
+    """Map EVE normalized gaze labels back to the raw camera coordinate frame.
+
+    EVE decodes its labels with a negative y component. Its screen-projection
+    path negates that vector and applies ``R.T``; therefore the model's
+    reverse-ray target in camera coordinates is ``R.T @ v_EVE``. Encode the
+    result using this project's ``+sin(pitch)`` convention.
+    """
+    angles = np.asarray(gaze_angles, dtype=np.float64)
+    rotation = np.asarray(normalization_rotation, dtype=np.float64)
+    if angles.shape[-1] != 2 or rotation.shape[-2:] != (3, 3):
+        raise ValueError('expected gaze angles (...,2) and normalization rotations (...,3,3)')
+    if not np.isfinite(angles).all() or not np.isfinite(rotation).all():
+        raise ValueError('EVE gaze angles and rotations must be finite')
+    pitch, yaw = angles[..., 0], angles[..., 1]
+    normalized_reverse = np.stack((np.cos(pitch) * np.sin(yaw),
+                                   -np.sin(pitch),
+                                   np.cos(pitch) * np.cos(yaw)), axis=-1)
+    camera_reverse = np.einsum('...ji,...j->...i', rotation, normalized_reverse)
+    norm = np.linalg.norm(camera_reverse, axis=-1, keepdims=True)
+    if np.any(norm < 1e-9):
+        raise ValueError('EVE rotation produced a zero gaze vector')
+    camera_reverse /= norm
+    model_pitch = np.arcsin(np.clip(camera_reverse[..., 1], -1.0, 1.0))
+    model_yaw = np.arctan2(camera_reverse[..., 0], camera_reverse[..., 2])
+    return np.stack((model_pitch, model_yaw), axis=-1).astype(np.float32)
+
+
+def deterministic_subject_splits(subjects, seed=42, train_fraction=0.8, validation_fraction=0.1):
+    """Make a reproducible participant split and return each exact subject list."""
+    subjects = sorted({str(subject) for subject in subjects})
+    if len(subjects) < 3:
+        raise ValueError('at least three subjects are required for train/validation/test splits')
+    shuffled = np.asarray(subjects, dtype=object)
+    np.random.default_rng(seed).shuffle(shuffled)
+    n_train = max(1, int(np.floor(len(subjects) * train_fraction)))
+    n_validation = max(1, int(np.floor(len(subjects) * validation_fraction)))
+    if n_train + n_validation >= len(subjects):
+        n_train = len(subjects) - n_validation - 1
+    return {
+        'train': sorted(shuffled[:n_train].tolist()),
+        'val': sorted(shuffled[n_train:n_train + n_validation].tolist()),
+        'test': sorted(shuffled[n_train + n_validation:].tolist()),
+    }
+
+
+def _read_clip(cap, frame_indices, extractor, with_faces):
+    patches, faces, masks, heads = [], [], [], []
+    if not frame_indices:
+        raise ValueError('empty frame window')
+    previous_index = None
+    for frame_index in frame_indices:
+        if previous_index is None or int(frame_index) != previous_index + 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
+        ok, bgr = cap.read()
+        if not ok:
+            raise ValueError(f'cannot decode video frame {frame_index}')
+        processed = extractor(bgr)
+        if processed['head_angles_rad'] is None:
+            raise ValueError(f'MediaPipe returned no face pose at frame {frame_index}')
+        patches.append(processed['patches'][..., :3])
+        masks.append(processed['masks'])
+        heads.append(processed['head_angles_rad'])
+        if with_faces:
+            faces.append(processed['face_patch'])
+        previous_index = int(frame_index)
+    return np.asarray(patches), np.asarray(faces), np.asarray(masks), np.asarray(heads)
+
+
+class SyntheticOwnVideoDataset(Dataset):
+    """Two synchronized SYNTHETIC_OWN camera streams with per-frame gaze labels."""
+
+    COLUMNS = [
+        'subject', 'take_id', 'frame_id', 'timestamp_sec', 'video_file',
+        'gaze_left_cam_pitch_deg', 'gaze_left_cam_yaw_deg',
+        'gaze_right_cam_pitch_deg', 'gaze_right_cam_yaw_deg',
+        'eye_left_world_x_cm', 'eye_left_world_y_cm', 'eye_left_world_z_cm',
+        'eye_right_world_x_cm', 'eye_right_world_y_cm', 'eye_right_world_z_cm',
+        'is_eye_left_visible', 'is_eye_right_visible', 'is_valid_sample',
+    ]
+
+    def __init__(self, root, extractor, split='train', subjects=None, length=32, stride=8,
+                 frame_step=2, seed=42, augmentation_configs=None, max_augmentations=2,
+                 include_faces=False):
+        self.root = Path(root)
+        self.extractor = extractor
+        self.length = int(length)
+        self.stride = int(stride)
+        self.frame_step = int(frame_step)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.augmentation_configs = augmentation_configs
+        self.max_augmentations = int(max_augmentations)
+        self.include_faces = bool(include_faces)
+        if self.length < 1 or self.stride < 1 or self.frame_step < 1:
+            raise ValueError('length, stride, and frame_step must be positive')
+
+        left = pd.read_parquet(self.root / 'cam_left/metadata.parquet', columns=self.COLUMNS)
+        right = pd.read_parquet(self.root / 'cam_right/metadata.parquet', columns=self.COLUMNS)
+        available_subjects = sorted(set(left['subject'].astype(str)) & set(right['subject'].astype(str)))
+        self.subject_splits = deterministic_subject_splits(available_subjects, seed=seed)
+        chosen_subjects = sorted(set(subjects)) if subjects is not None else self.subject_splits[split]
+        if split not in ('train', 'val', 'test'):
+            raise ValueError("split must be 'train', 'val', or 'test'")
+        if not set(chosen_subjects).issubset(available_subjects):
+            raise ValueError('selected SYNTHETIC_OWN subject is absent from both camera metadata files')
+        left = left[left['subject'].astype(str).isin(chosen_subjects)].copy()
+        right = right[right['subject'].astype(str).isin(chosen_subjects)].copy()
+        keys = ['subject', 'take_id', 'frame_id']
+        self.rows = left.merge(right, on=keys, suffixes=('_leftcam', '_rightcam'), validate='one_to_one')
+        self.rows = self.rows.sort_values(keys, kind='stable').reset_index(drop=True)
+        self.rows['timestamp_delta_sec'] = self.rows['timestamp_sec_leftcam'] - self.rows['timestamp_sec_rightcam']
+        if self.rows['timestamp_delta_sec'].abs().max() > 1e-6:
+            raise ValueError('left/right SYNTHETIC_OWN timestamps differ by more than 1 microsecond')
+
+        self.windows = []
+        self.recording_ids = []
+        for (subject, take_id), group in self.rows.groupby(['subject', 'take_id'], sort=True):
+            group = group.sort_values('frame_id', kind='stable')
+            row_indices = group.index.to_numpy(dtype=np.int64)[::self.frame_step]
+            for start in range(0, len(row_indices) - self.length + 1, self.stride):
+                window = row_indices[start:start + self.length]
+                frame_ids = self.rows.loc[window, 'frame_id'].to_numpy(dtype=np.int64)
+                if not np.all(np.diff(frame_ids) == self.frame_step):
+                    continue
+                self.windows.append(window)
+                self.recording_ids.append(f'{subject}_take{int(take_id):02d}')
+        if not self.windows:
+            raise ValueError(f'no complete SYNTHETIC_OWN windows for split={split} subjects={chosen_subjects}')
+        self.subjects = chosen_subjects
+
+    def __len__(self):
+        return len(self.windows)
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def __getitem__(self, index):
+        window_indices = self.windows[index]
+        rows = self.rows.loc[window_indices].reset_index(drop=True)
+        video_paths = [
+            self.root / 'cam_left' / str(rows.video_file_leftcam.iloc[0]),
+            self.root / 'cam_right' / str(rows.video_file_rightcam.iloc[0]),
+        ]
+        caps = [cv2.VideoCapture(str(path)) for path in video_paths]
+        if not all(cap.isOpened() for cap in caps):
+            for cap in caps:
+                cap.release()
+            raise FileNotFoundError(f'cannot open SYNTHETIC_OWN stereo videos: {video_paths}')
+
+        images, faces, masks, heads, targets, valid, frame_pairs, timestamps = [], [], [], [], [], [], [], []
+        centers = []
+        try:
+            frame_ids = rows['frame_id'].astype(int).tolist()
+            view_results = [_read_clip(cap, frame_ids, self.extractor, self.include_faces) for cap in caps]
+        finally:
+            for cap in caps:
+                cap.release()
+
+        for time_index, row in rows.iterrows():
+            frame_images, frame_faces, frame_masks, frame_heads, frame_targets, frame_valid, frame_centers = [], [], [], [], [], [], []
+            for camera_index, (suffix, processed) in enumerate(zip(('leftcam', 'rightcam'), view_results)):
+                camera_patches, camera_faces, camera_masks, camera_heads = processed
+                frame_images.extend(camera_patches[time_index])
+                frame_masks.extend(camera_masks[time_index])
+                frame_heads.extend([camera_heads[time_index]] * 2)
+                if self.include_faces:
+                    frame_faces.append(camera_faces[time_index])
+                for eye in ('left', 'right'):
+                    pitch = row[f'gaze_{eye}_cam_pitch_deg_{suffix}']
+                    yaw = row[f'gaze_{eye}_cam_yaw_deg_{suffix}']
+                    frame_targets.append(synthetic_camera_angles_to_model(pitch, yaw))
+                    is_visible = bool(row[f'is_eye_{eye}_visible_{suffix}'])
+                    camera_valid = bool(row[f'is_valid_sample_{suffix}'])
+                    frame_valid.append(camera_valid and is_visible and np.isfinite([pitch, yaw]).all())
+                    frame_centers.append([
+                        float(row[f'eye_{eye}_world_{axis}_cm_{suffix}']) * 10.0 for axis in 'xyz'
+                    ])
+            images.append(frame_images)
+            masks.append(frame_masks)
+            heads.append(frame_heads)
+            targets.append(frame_targets)
+            valid.append(frame_valid)
+            centers.append(frame_centers)
+            if self.include_faces:
+                faces.append(frame_faces)
+            frame_id = int(row.frame_id)
+            frame_pairs.append([frame_id, frame_id])
+            timestamps.append([float(row.timestamp_sec_leftcam), float(row.timestamp_sec_rightcam)])
+
+        images = np.asarray(images, dtype=np.uint8)
+        seed = self.seed + self.epoch * len(self) + int(index)
+        selected = []
+        if self.augmentation_configs is not None:
+            images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
+        images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
+        result = {
+            'images': torch.from_numpy(images),
+            'head_angles': torch.from_numpy(np.asarray(heads, dtype=np.float32)),
+            'targets': torch.from_numpy(np.asarray(targets, dtype=np.float32)),
+            'valid': torch.from_numpy(np.asarray(valid, dtype=bool)),
+            'masks': torch.from_numpy(np.asarray(masks, dtype=np.uint8)),
+            'frame_pairs': torch.tensor(frame_pairs, dtype=torch.int64),
+            'timestamps': torch.tensor(timestamps, dtype=torch.float64),
+            'eye_centers_world_mm': torch.tensor(centers, dtype=torch.float32),
+            'augmentation_seed': seed,
+            'augmentation_names': ','.join(selected),
+            'recording': self.recording_ids[index],
+            'source': 'SYNTHETIC_OWN',
+        }
+        if self.include_faces:
+            face_array = np.asarray(faces, dtype=np.uint8).transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
+            result['faces'] = torch.from_numpy(face_array)
+        return result
+
+
+class PhotoGazeDataset(Dataset):
+    """Single-image gaze samples; temporal models receive T=1 for this source."""
+
+    def __init__(self, name, metadata_path, image_root, image_path_column, subject_column,
+                 pitch_column, yaw_column, extractor, split='train', seed=42,
+                 subject_path_column=None, subject_split=None, augmentation_configs=None,
+                 max_augmentations=2, max_abs_pitch=np.pi / 2, max_abs_yaw=np.pi / 2):
+        self.name = str(name)
+        self.image_root = Path(image_root)
+        self.image_path_column = image_path_column
+        self.subject_path_column = subject_path_column
+        self.extractor = extractor
+        self.augmentation_configs = augmentation_configs
+        self.max_augmentations = int(max_augmentations)
+        self.seed = int(seed)
+        self.epoch = 0
+        if isinstance(metadata_path, pd.DataFrame):
+            data = metadata_path.copy()
+        else:
+            path = Path(metadata_path)
+            data = pd.read_csv(path) if path.suffix.lower() == '.csv' else pd.read_parquet(path)
+        required = {image_path_column, subject_column, pitch_column, yaw_column}
+        missing = sorted(required - set(data.columns))
+        if missing:
+            raise ValueError(f'{self.name} metadata lacks required fields: {missing}')
+        data = data.copy()
+        self.metadata_rows = len(data)
+        resolved_paths = [self.image_path(row) for _, row in data.iterrows()]
+        image_exists = np.asarray([path.is_file() for path in resolved_paths], dtype=bool)
+        self.missing_image_count = int((~image_exists).sum())
+        self.missing_image_examples = [str(path) for path, exists in zip(resolved_paths, image_exists)
+                                       if not exists][:20]
+        data['_resolved_image_path'] = [str(path) for path in resolved_paths]
+        data = data.loc[image_exists].reset_index(drop=True)
+        data['_pitch_model'] = pd.to_numeric(data[pitch_column], errors='coerce')
+        data['_yaw_model'] = pd.to_numeric(data[yaw_column], errors='coerce')
+        label_valid = (np.isfinite(data['_pitch_model']) & np.isfinite(data['_yaw_model']) &
+                       (data['_pitch_model'].abs() < max_abs_pitch) & (data['_yaw_model'].abs() < max_abs_yaw))
+        self.label_filtered = int((~label_valid).sum())
+        data = data.loc[label_valid].reset_index(drop=True)
+        subjects = data[subject_column].astype(str).unique().tolist()
+        if subject_split is not None:
+            if split not in subject_split:
+                raise ValueError(f'{self.name} subject split has no {split!r} entry')
+            chosen = {str(x) for x in subject_split[split]}
+        else:
+            self.subject_splits = deterministic_subject_splits(subjects, seed=seed)
+            if split not in self.subject_splits:
+                raise ValueError("split must be 'train', 'val', or 'test'")
+            chosen = set(self.subject_splits[split])
+        self.subject_column = subject_column
+        self.rows = data[data[subject_column].astype(str).isin(chosen)].reset_index(drop=True)
+        self.split_subjects = sorted(chosen)
+        if self.rows.empty:
+            raise ValueError(f'{self.name} has no labelled images for split={split}')
+
+    def __len__(self):
+        return len(self.rows)
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def image_path(self, row):
+        relative = Path(str(row[self.image_path_column]).replace('\\', '/'))
+        if relative.is_absolute():
+            return relative
+        if self.subject_path_column is not None:
+            return self.image_root / str(row[self.subject_path_column]) / relative
+        return self.image_root / relative
+
+    def __getitem__(self, index):
+        row = self.rows.iloc[int(index)]
+        path = Path(row['_resolved_image_path'])
+        if not path.is_file():
+            raise FileNotFoundError(f'{self.name} image is missing: {path}')
+        encoded = np.fromfile(path, dtype=np.uint8)
+        bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f'{self.name} image cannot be decoded: {path}')
+        processed = self.extractor(bgr)
+        if processed['head_angles_rad'] is None:
+            raise ValueError(f'MediaPipe returned no pose for {self.name} image: {path}')
+        images = processed['patches'][..., :3][None]
+        seed = self.seed + self.epoch * len(self) + int(index)
+        selected = []
+        if self.augmentation_configs is not None:
+            images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
+        images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
+        target = np.array([float(row['_pitch_model']), float(row['_yaw_model'])], dtype=np.float32)
+        return {
+            'images': torch.from_numpy(images),
+            'head_angles': torch.from_numpy(np.broadcast_to(processed['head_angles_rad'], (1, 2, 2)).copy()),
+            'targets': torch.from_numpy(np.broadcast_to(target, (1, 2, 2)).copy()),
+            'valid': torch.ones((1, 2), dtype=torch.bool),
+            'masks': torch.from_numpy(processed['masks'][None]),
+            'faces': torch.from_numpy(processed['face_patch'][None, None].transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0),
+            'frame_pairs': torch.zeros((1, 2), dtype=torch.int64),
+            'timestamps': torch.zeros((1, 2), dtype=torch.float64),
+            'augmentation_seed': seed,
+            'augmentation_names': ','.join(selected),
+            'recording': f'{self.name}:{row[self.subject_column]}:{index}',
+            'source': self.name,
+            'image_path': str(path),
+        }
