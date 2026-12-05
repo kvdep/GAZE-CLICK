@@ -65,8 +65,26 @@ class VideoAugmentationComparisonTests(unittest.TestCase):
             and "show_augmentation_lab(name, clip[:PREVIEW_FRAMES])" in "".join(cell.get("source", []))
         ]
         self.assertEqual(len(gallery_cells), 84)
-        self.assertTrue(all(cell.get("outputs", []) == [] for cell in gallery_cells))
-        self.assertTrue(all(cell.get("execution_count") is None for cell in gallery_cells))
+        self.assertTrue(all(cell.get("execution_count") is not None for cell in gallery_cells))
+        for cell in gallery_cells:
+            html_outputs = [
+                "".join(output["data"]["text/html"])
+                if isinstance(output["data"]["text/html"], list)
+                else output["data"]["text/html"]
+                for output in cell.get("outputs", [])
+                if "text/html" in output.get("data", {})
+            ]
+            self.assertTrue(
+                any("data:video/mp4;base64," in value for value in html_outputs),
+                "".join(cell.get("source", [])).splitlines()[0],
+            )
+        widget_state = (
+            self.notebook.get("metadata", {})
+            .get("widgets", {})
+            .get("application/vnd.jupyter.widget-state+json", {})
+            .get("state", {})
+        )
+        self.assertGreater(len(widget_state), 0)
         self.assertEqual(len(self.namespace["TUNABLE_PARAMS"]), 84)
 
     def test_additive_noise_enumerates_every_documented_category_pair(self):

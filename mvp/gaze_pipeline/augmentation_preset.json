@@ -1,0 +1,1256 @@
+{
+  "max_transforms": 3,
+  "configs": [
+    {
+      "name": "AdditiveNoise",
+      "params": {
+        "noise_type": "uniform",
+        "spatial_mode": "constant",
+        "noise_params": null,
+        "approximation": 1.0
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "AdvancedBlur",
+      "params": {
+        "blur_limit": [
+          5,
+          5
+        ],
+        "sigma_x_limit": [
+          0.6,
+          0.6
+        ],
+        "sigma_y_limit": [
+          0.6,
+          0.6
+        ],
+        "rotate_limit": [
+          0,
+          0
+        ],
+        "beta_limit": [
+          0.5,
+          8.0
+        ],
+        "noise_limit": [
+          0.9,
+          1.1
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Affine",
+      "params": {
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "translate_percent": null,
+        "translate_px": null,
+        "rotate": [
+          0,
+          0
+        ],
+        "shear": [
+          0.0,
+          0.0
+        ],
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "fit_output": false,
+        "keep_ratio": false,
+        "rotate_method": "largest_box",
+        "balanced_scale": false,
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "AutoContrast",
+      "params": {
+        "cutoff": 0,
+        "ignore": null,
+        "method": "cdf"
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Blur",
+      "params": {
+        "blur_limit": [
+          5,
+          5
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "CLAHE",
+      "params": {
+        "clip_limit": 4.0,
+        "tile_grid_size": [
+          8,
+          8
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "CenterCrop",
+      "params": {
+        "pad_if_needed": false,
+        "pad_position": "center",
+        "border_mode": 0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "height": 224,
+        "width": 224
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ChannelDropout",
+      "params": {
+        "channel_drop_range": [
+          1,
+          1
+        ],
+        "fill": 0
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ChannelShuffle",
+      "params": {},
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ChromaticAberration",
+      "params": {
+        "primary_distortion_limit": [
+          0.0,
+          0.0
+        ],
+        "secondary_distortion_limit": [
+          0.0,
+          0.0
+        ],
+        "mode": "green_purple",
+        "interpolation": 1
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "CoarseDropout",
+      "params": {
+        "num_holes_range": [
+          2,
+          2
+        ],
+        "hole_height_range": [
+          0.15000000000000002,
+          0.15000000000000002
+        ],
+        "hole_width_range": [
+          0.15000000000000002,
+          0.15000000000000002
+        ],
+        "fill": 0,
+        "fill_mask": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ColorJitter",
+      "params": {
+        "brightness": [
+          1.0,
+          1.0
+        ],
+        "contrast": [
+          1.0,
+          1.0
+        ],
+        "saturation": [
+          1.0,
+          1.0
+        ],
+        "hue": [
+          0.0,
+          0.0
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Crop",
+      "params": {
+        "x_min": 8,
+        "y_min": 8,
+        "x_max": 248,
+        "y_max": 248,
+        "pad_if_needed": false,
+        "pad_position": "center",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Defocus",
+      "params": {
+        "radius": [
+          6,
+          6
+        ],
+        "alias_blur": [
+          0.3,
+          0.3
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Downscale",
+      "params": {
+        "scale_range": [
+          0.25,
+          0.25
+        ],
+        "interpolation_pair": {
+          "upscale": 0,
+          "downscale": 0
+        }
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ElasticTransform",
+      "params": {
+        "alpha": 1,
+        "sigma": 50,
+        "interpolation": 1,
+        "approximate": false,
+        "same_dxdy": false,
+        "mask_interpolation": 0,
+        "noise_distribution": "gaussian",
+        "keypoint_remapping_method": "mask",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Emboss",
+      "params": {
+        "alpha": [
+          0.35,
+          0.35
+        ],
+        "strength": [
+          0.44999999999999996,
+          0.44999999999999996
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Equalize",
+      "params": {
+        "mode": "cv",
+        "by_channels": true,
+        "mask": null,
+        "mask_params": []
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Erasing",
+      "params": {
+        "scale": [
+          0.17500000000000002,
+          0.17500000000000002
+        ],
+        "ratio": [
+          1.7999999999999998,
+          1.7999999999999998
+        ],
+        "fill": 0,
+        "fill_mask": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "FancyPCA",
+      "params": {
+        "alpha": 0.1
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "GaussNoise",
+      "params": {
+        "std_range": [
+          0.32,
+          0.32
+        ],
+        "mean_range": [
+          0.0,
+          0.0
+        ],
+        "per_channel": true,
+        "noise_scale_factor": 1
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "GaussianBlur",
+      "params": {
+        "blur_limit": 0,
+        "sigma_limit": [
+          1.75,
+          1.75
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "GlassBlur",
+      "params": {
+        "sigma": 0.7,
+        "max_delta": 4,
+        "iterations": 2,
+        "mode": "fast"
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "GridDistortion",
+      "params": {
+        "num_steps": 5,
+        "distort_limit": [
+          0.0,
+          0.0
+        ],
+        "interpolation": 1,
+        "normalized": true,
+        "mask_interpolation": 0,
+        "keypoint_remapping_method": "mask",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "GridDropout",
+      "params": {
+        "ratio": 0.5,
+        "random_offset": true,
+        "unit_size_range": null,
+        "holes_number_xy": null,
+        "shift_xy": [
+          0,
+          0
+        ],
+        "fill": 0,
+        "fill_mask": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "HorizontalFlip",
+      "params": {},
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "HueSaturationValue",
+      "params": {
+        "hue_shift_limit": [
+          0,
+          0
+        ],
+        "sat_shift_limit": [
+          0,
+          0
+        ],
+        "val_shift_limit": [
+          0,
+          0
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ISONoise",
+      "params": {
+        "color_shift": [
+          0.030000000000000002,
+          0.030000000000000002
+        ],
+        "intensity": [
+          0.3,
+          0.3
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Illumination",
+      "params": {
+        "mode": "linear",
+        "intensity_range": [
+          0.10500000000000001,
+          0.10500000000000001
+        ],
+        "effect_type": "both",
+        "angle_range": [
+          180,
+          180
+        ],
+        "center_range": [
+          0.1,
+          0.9
+        ],
+        "sigma_range": [
+          0.2,
+          1.0
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ImageCompression",
+      "params": {
+        "compression_type": "jpeg",
+        "quality_range": [
+          100,
+          100
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "InvertImg",
+      "params": {},
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "LongestMaxSize",
+      "params": {
+        "max_size": 220,
+        "max_size_hw": null,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "MedianBlur",
+      "params": {
+        "blur_limit": [
+          5,
+          5
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Morphological",
+      "params": {
+        "scale": [
+          2,
+          2
+        ],
+        "operation": "dilation"
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "MotionBlur",
+      "params": {
+        "blur_limit": [
+          5,
+          5
+        ],
+        "allow_shifted": true,
+        "angle_range": [
+          180,
+          180
+        ],
+        "direction_range": [
+          0.0,
+          0.0
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "MultiplicativeNoise",
+      "params": {
+        "multiplier": [
+          1.0,
+          1.0
+        ],
+        "per_channel": false,
+        "elementwise": false
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "OpticalDistortion",
+      "params": {
+        "distort_limit": [
+          0.0,
+          0.0
+        ],
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "mode": "camera",
+        "keypoint_remapping_method": "mask",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Pad",
+      "params": {
+        "padding": 12,
+        "fill": 0,
+        "fill_mask": 0,
+        "border_mode": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "PadIfNeeded",
+      "params": {
+        "min_height": 280,
+        "min_width": 280,
+        "pad_height_divisor": null,
+        "pad_width_divisor": null,
+        "position": "center",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Perspective",
+      "params": {
+        "scale": [
+          0.07500000000000001,
+          0.07500000000000001
+        ],
+        "keep_size": true,
+        "fit_output": false,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "PiecewiseAffine",
+      "params": {
+        "scale": [
+          0.04,
+          0.04
+        ],
+        "nb_rows": [
+          4,
+          4
+        ],
+        "nb_cols": [
+          4,
+          4
+        ],
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "absolute_scale": false,
+        "keypoint_remapping_method": "mask",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "PixelDropout",
+      "params": {
+        "dropout_prob": 0.01,
+        "per_channel": false,
+        "drop_value": 0,
+        "mask_drop_value": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "PlanckianJitter",
+      "params": {
+        "mode": "blackbody",
+        "temperature_limit": null,
+        "sampling_method": "uniform"
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "PlasmaBrightnessContrast",
+      "params": {
+        "brightness_range": [
+          0.0,
+          0.0
+        ],
+        "contrast_range": [
+          0.0,
+          0.0
+        ],
+        "plasma_size": 256,
+        "roughness": 3.0
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "PlasmaShadow",
+      "params": {
+        "shadow_intensity_range": [
+          0.5,
+          0.5
+        ],
+        "plasma_size": 256,
+        "roughness": 3.0
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Posterize",
+      "params": {
+        "num_bits": 4
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RGBShift",
+      "params": {
+        "r_shift_limit": [
+          0,
+          0
+        ],
+        "g_shift_limit": [
+          0,
+          0
+        ],
+        "b_shift_limit": [
+          0,
+          0
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RandomBrightnessContrast",
+      "params": {
+        "brightness_limit": [
+          0.0,
+          0.0
+        ],
+        "contrast_limit": [
+          0.0,
+          0.0
+        ],
+        "brightness_by_max": true,
+        "ensure_safe_range": false
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RandomCrop",
+      "params": {
+        "pad_if_needed": false,
+        "pad_position": "center",
+        "border_mode": 0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "height": 224,
+        "width": 224
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomCropFromBorders",
+      "params": {
+        "crop_left": 0.1,
+        "crop_right": 0.1,
+        "crop_top": 0.1,
+        "crop_bottom": 0.1
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomFog",
+      "params": {
+        "alpha_coef": 0.08,
+        "fog_coef_range": [
+          0.65,
+          0.65
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RandomGamma",
+      "params": {
+        "gamma_limit": [
+          100,
+          100
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RandomGravel",
+      "params": {
+        "gravel_roi": [
+          0.1,
+          0.4,
+          0.9,
+          0.9
+        ],
+        "number_of_patches": 2
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomGridShuffle",
+      "params": {
+        "grid": [
+          3,
+          3
+        ]
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomRain",
+      "params": {
+        "slant_range": [
+          0,
+          0
+        ],
+        "drop_length": null,
+        "drop_width": 1,
+        "drop_color": [
+          200,
+          200,
+          200
+        ],
+        "blur_value": 7,
+        "brightness_coefficient": 0.7,
+        "rain_type": "default"
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomResizedCrop",
+      "params": {
+        "scale": [
+          0.54,
+          0.54
+        ],
+        "ratio": [
+          1.0416666666666665,
+          1.0416666666666665
+        ],
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null,
+        "size": [
+          256,
+          256
+        ]
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomRotate90",
+      "params": {},
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomScale",
+      "params": {
+        "scale_limit": [
+          0.0,
+          0.0
+        ],
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomShadow",
+      "params": {
+        "shadow_roi": [
+          0,
+          0.5,
+          1,
+          1
+        ],
+        "num_shadows_limit": [
+          2,
+          2
+        ],
+        "shadow_dimension": 5,
+        "shadow_intensity_range": [
+          0.5,
+          0.5
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "RandomSizedCrop",
+      "params": {
+        "w2h_ratio": 1.0,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null,
+        "min_max_height": [
+          220,
+          220
+        ],
+        "size": [
+          256,
+          256
+        ]
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomSnow",
+      "params": {
+        "brightness_coeff": 2.5,
+        "snow_point_range": [
+          0.2,
+          0.2
+        ],
+        "method": "bleach"
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomSunFlare",
+      "params": {
+        "flare_roi": [
+          0,
+          0,
+          1,
+          0.5
+        ],
+        "src_radius": 400,
+        "src_color": [
+          255,
+          255,
+          255
+        ],
+        "angle_range": [
+          0,
+          1
+        ],
+        "num_flare_circles_range": [
+          8,
+          8
+        ],
+        "method": "overlay"
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RandomToneCurve",
+      "params": {
+        "scale": 0.1,
+        "per_channel": false
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Resize",
+      "params": {
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null,
+        "height": 256,
+        "width": 256
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "RingingOvershoot",
+      "params": {
+        "blur_limit": [
+          11,
+          11
+        ],
+        "cutoff": [
+          1.1780972450961724,
+          1.1780972450961724
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Rotate",
+      "params": {
+        "limit": [
+          0,
+          0
+        ],
+        "interpolation": 1,
+        "border_mode": 0,
+        "rotate_method": "largest_box",
+        "crop_border": false,
+        "mask_interpolation": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "SafeRotate",
+      "params": {
+        "limit": [
+          0,
+          0
+        ],
+        "interpolation": 1,
+        "border_mode": 0,
+        "rotate_method": "largest_box",
+        "mask_interpolation": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "SaltAndPepper",
+      "params": {
+        "amount": [
+          0.034999999999999996,
+          0.034999999999999996
+        ],
+        "salt_vs_pepper": [
+          0.5,
+          0.5
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Sharpen",
+      "params": {
+        "alpha": [
+          0.35,
+          0.35
+        ],
+        "lightness": [
+          0.75,
+          0.75
+        ],
+        "method": "kernel",
+        "kernel_size": 5,
+        "sigma": 1.0
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ShiftScaleRotate",
+      "params": {
+        "shift_limit": [
+          0.0,
+          0.0
+        ],
+        "scale_limit": [
+          0.0,
+          0.0
+        ],
+        "rotate_limit": [
+          0,
+          0
+        ],
+        "interpolation": 1,
+        "border_mode": 0,
+        "shift_limit_x": null,
+        "shift_limit_y": null,
+        "rotate_method": "largest_box",
+        "mask_interpolation": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ShotNoise",
+      "params": {
+        "scale_range": [
+          0.2,
+          0.2
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "SmallestMaxSize",
+      "params": {
+        "max_size": 220,
+        "max_size_hw": null,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "area_for_downscale": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Solarize",
+      "params": {
+        "threshold_range": [
+          0.5,
+          0.5
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Spatter",
+      "params": {
+        "mean": [
+          0.65,
+          0.65
+        ],
+        "std": [
+          0.3,
+          0.3
+        ],
+        "gauss_sigma": [
+          2,
+          2
+        ],
+        "cutout_threshold": [
+          0.68,
+          0.68
+        ],
+        "intensity": [
+          0.6,
+          0.6
+        ],
+        "mode": "rain",
+        "color": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "SquareSymmetry",
+      "params": {},
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "Superpixels",
+      "params": {
+        "p_replace": [
+          0.05,
+          0.05
+        ],
+        "n_segments": [
+          100,
+          100
+        ],
+        "max_size": 128,
+        "interpolation": 1
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ThinPlateSpline",
+      "params": {
+        "scale_range": [
+          0.30000000000000004,
+          0.30000000000000004
+        ],
+        "num_control_points": 4,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "keypoint_remapping_method": "mask",
+        "border_mode": 0,
+        "fill": 0,
+        "fill_mask": 0
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ToGray",
+      "params": {
+        "num_output_channels": 3,
+        "method": "weighted_average"
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "ToSepia",
+      "params": {},
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "Transpose",
+      "params": {},
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "UnsharpMask",
+      "params": {
+        "blur_limit": [
+          5,
+          5
+        ],
+        "sigma_limit": 0.0,
+        "alpha": [
+          0.35,
+          0.35
+        ],
+        "threshold": 10
+      },
+      "enabled": true,
+      "p": 0.15
+    },
+    {
+      "name": "VerticalFlip",
+      "params": {},
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "XYMasking",
+      "params": {
+        "num_masks_x": 1,
+        "num_masks_y": 0,
+        "mask_x_length": [
+          14,
+          14
+        ],
+        "mask_y_length": 0,
+        "fill": 0,
+        "fill_mask": null
+      },
+      "enabled": false,
+      "p": 0.15
+    },
+    {
+      "name": "ZoomBlur",
+      "params": {
+        "max_factor": [
+          1.155,
+          1.155
+        ],
+        "step_factor": [
+          0.02,
+          0.02
+        ]
+      },
+      "enabled": true,
+      "p": 0.15
+    }
+  ]
+}
