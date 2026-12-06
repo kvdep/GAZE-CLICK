@@ -85,13 +85,13 @@ CSV из конкретного прогона находится рядом с 
 
 ## 7. Обучение, чекпоинты и метрики
 
-Источник-микс задаёт доли optimizer steps: EVE `35%`, SYNTHETIC_OWN_VIDEO `35%`, SYNTHETIC_OWN_STILL `10%`, MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE — по `5%`. Аугментации читаются из `mvp/gaze_pipeline/augmentation_preset.json`; val/test идут без аугментаций.
+Источник-микс задаёт доли optimizer steps: EVE `35%`, SYNTHETIC_OWN_VIDEO `35%`, SYNTHETIC_OWN_STILL `10%`, MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE — по `5%`. Аугментации читаются из `mvp/gaze_pipeline/augmentation_preset.json`; val/test идут без аугментаций. Фото входят в обучение и в ограниченную проверочную выборку val; test/inference использует только видео `SYNTHETIC_OWN_VIDEO`.
 
 Требование пользователя: «веса обязательно сохранять каждые реальные 15 минут независимо от текущего состояния эпохи или действий с возможностью бесшовного восстановления». Реализовано сохранение на ближайшей границе optimizer step после 900 секунд, atomic latest-файла и датированных снимков; в них входят модель, optimizer, RNG, позиция каждого sampler, следующая позиция source schedule и offset train CSV. По окончании эпохи пишется отдельный снимок.
 
 Если FaceLandmarker не находит лицо в отдельном EVE-кадре или не возвращает head pose, этот кадр не обрывает запуск: eye crops, маски и pose заполняются нулями; `valid=False` ставится только двум меткам глаз соответствующей камеры. Значит, эти два выхода не входят в gaze-loss, а остальные глаза и кадры окна остаются обучаемыми. Счётчики попыток и пропусков по записям сохраняются в `eve_mediapipe_detection_summary.csv`. RNG и эти счётчики входят в resumable state EVE-записей, чтобы восстановление не сбрасывало аугментации или аудит.
 
-`validation_summary.csv` и `test_summary.csv` создаются из `evaluate()`-предсказаний. В них mean/median/std/p95 угловой ошибки и R² компонент единичного вектора взгляда. Для экранных пикселей нужны проверенные `subject×take_id` camera keys; угловые метрики не преобразуются в экранные без этих ключей.
+Ноутбук по умолчанию оценивает первые 50 последовательных batch каждого val-loader; `validation_summary.csv` сохраняет фактическое число batch и лимит. Полный test не ограничивается и содержит только видеоклипы SYNTHETIC_OWN. `validation_summary.csv` и `test_summary.csv` создаются из `evaluate()`-предсказаний и содержат mean/median/std/p95 угловой ошибки и R² компонент единичного вектора взгляда. `evaluation_scope.json` фиксирует объём val и состав test. Для экранных пикселей нужны проверенные `subject×take_id` camera keys; угловые метрики не преобразуются в экранные без этих ключей.
 
 ## 8. Карта кода
 
