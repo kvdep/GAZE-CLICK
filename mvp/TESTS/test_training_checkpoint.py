@@ -90,9 +90,13 @@ def test_checkpoint_refuses_changed_metadata(tmp_path):
 
 
 def test_checkpoint_allows_only_explicitly_mutable_resume_metadata(tmp_path):
-    dataset = list(range(8))
+    dataset = list(range(256))
     sampler = StatefulRandomSampler(dataset, seed=7)
     loader = DataLoader(dataset, sampler=sampler, batch_size=2, num_workers=0)
+    iterator = iter(loader)
+    for _ in range(32):
+        next(iterator)
+    expected_next_batch = sampler.permutation[64:72].tolist()
     model = torch.nn.Linear(1, 1)
     optimizer = torch.optim.AdamW(model.parameters())
     metrics_path = initialize_metrics_csv(tmp_path / "batch-change.csv", ["step"])
@@ -114,8 +118,10 @@ def test_checkpoint_allows_only_explicitly_mutable_resume_metadata(tmp_path):
         "gradient_accumulation": 16,
         "effective_batch_size": 128,
     }
+    resumed_sampler = StatefulRandomSampler(dataset, seed=7)
+    resumed_loader = DataLoader(dataset, sampler=resumed_sampler, batch_size=8, num_workers=0)
     resumed_manager = TrainingCheckpointManager(
-        tmp_path / "batch-change-run", model, optimizer, {"train": loader}, resumed_metadata,
+        tmp_path / "batch-change-run", model, optimizer, {"train": resumed_loader}, resumed_metadata,
         mutable_metadata_keys={
             "micro_batch_size", "gradient_accumulation", "effective_batch_size",
         },
@@ -127,9 +133,15 @@ def test_checkpoint_allows_only_explicitly_mutable_resume_metadata(tmp_path):
         "gradient_accumulation": {"saved": 32, "current": 16},
         "micro_batch_size": {"saved": 2, "current": 8},
     }
+    resumed_iterator = iter(resumed_loader)
+    assert next(resumed_iterator).tolist() == expected_next_batch
+    assert resumed_sampler.position == 72
 
+    forbidden_loader = DataLoader(
+        dataset, sampler=StatefulRandomSampler(dataset, seed=7), batch_size=8, num_workers=0,
+    )
     forbidden = TrainingCheckpointManager(
-        tmp_path / "batch-change-run", model, optimizer, {"train": loader},
+        tmp_path / "batch-change-run", model, optimizer, {"train": forbidden_loader},
         {**resumed_metadata, "architecture": "different-model"},
         mutable_metadata_keys={
             "micro_batch_size", "gradient_accumulation", "effective_batch_size",
