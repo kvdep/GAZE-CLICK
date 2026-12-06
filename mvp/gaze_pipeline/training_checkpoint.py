@@ -183,7 +183,7 @@ def initialize_metrics_csv(path: str | Path, fieldnames):
 class TrainingCheckpointManager:
     """Save complete optimizer-boundary state every interval and at epoch ends."""
 
-    def __init__(self, run_dir, model, optimizer, loaders, metadata, interval_seconds=900):
+    def __init__(self, run_dir, model, optimizer, loaders, metadata, interval_seconds=300):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.model = model
