@@ -89,6 +89,56 @@ def test_checkpoint_refuses_changed_metadata(tmp_path):
         incompatible.restore(metrics_path=metrics_path)
 
 
+def test_checkpoint_allows_only_explicitly_mutable_resume_metadata(tmp_path):
+    dataset = list(range(8))
+    sampler = StatefulRandomSampler(dataset, seed=7)
+    loader = DataLoader(dataset, sampler=sampler, batch_size=2, num_workers=0)
+    model = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    metrics_path = initialize_metrics_csv(tmp_path / "batch-change.csv", ["step"])
+    saved_metadata = {
+        "architecture": "test-linear",
+        "micro_batch_size": 2,
+        "gradient_accumulation": 32,
+        "effective_batch_size": 64,
+    }
+    saved_manager = TrainingCheckpointManager(
+        tmp_path / "batch-change-run", model, optimizer, {"train": loader}, saved_metadata,
+    )
+    progress = {"epoch": 0, "next_update_index": 4, "global_step": 4}
+    saved_manager.save(progress, metrics_path, reason="test")
+
+    resumed_metadata = {
+        "architecture": "test-linear",
+        "micro_batch_size": 8,
+        "gradient_accumulation": 16,
+        "effective_batch_size": 128,
+    }
+    resumed_manager = TrainingCheckpointManager(
+        tmp_path / "batch-change-run", model, optimizer, {"train": loader}, resumed_metadata,
+        mutable_metadata_keys={
+            "micro_batch_size", "gradient_accumulation", "effective_batch_size",
+        },
+    )
+
+    assert resumed_manager.restore(metrics_path=metrics_path) == progress
+    assert resumed_manager.last_metadata_changes == {
+        "effective_batch_size": {"saved": 64, "current": 128},
+        "gradient_accumulation": {"saved": 32, "current": 16},
+        "micro_batch_size": {"saved": 2, "current": 8},
+    }
+
+    forbidden = TrainingCheckpointManager(
+        tmp_path / "batch-change-run", model, optimizer, {"train": loader},
+        {**resumed_metadata, "architecture": "different-model"},
+        mutable_metadata_keys={
+            "micro_batch_size", "gradient_accumulation", "effective_batch_size",
+        },
+    )
+    with pytest.raises(ValueError, match="immutable keys"):
+        forbidden.restore(metrics_path=metrics_path)
+
+
 def test_checkpoint_restores_stateful_child_dataset_state(tmp_path):
     class StatefulDataset(torch.utils.data.Dataset):
         def __init__(self):

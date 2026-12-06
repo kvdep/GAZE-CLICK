@@ -183,13 +183,16 @@ def initialize_metrics_csv(path: str | Path, fieldnames):
 class TrainingCheckpointManager:
     """Save complete optimizer-boundary state every interval and at epoch ends."""
 
-    def __init__(self, run_dir, model, optimizer, loaders, metadata, interval_seconds=300):
+    def __init__(self, run_dir, model, optimizer, loaders, metadata, interval_seconds=300,
+                 mutable_metadata_keys=()):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.model = model
         self.optimizer = optimizer
         self.loaders = loaders
         self.metadata = metadata
+        self.mutable_metadata_keys = frozenset(str(key) for key in mutable_metadata_keys)
+        self.last_metadata_changes = {}
         self.interval_seconds = float(interval_seconds)
         if self.interval_seconds <= 0:
             raise ValueError("interval_seconds must be positive")
@@ -248,7 +251,25 @@ class TrainingCheckpointManager:
         payload = torch.load(path, map_location=map_location, weights_only=False)
         if payload.get("format_version") != 1:
             raise ValueError("unsupported resume checkpoint format")
-        if payload.get("metadata") != self.metadata:
+        saved_metadata = payload.get("metadata")
+        self.last_metadata_changes = {}
+        if isinstance(saved_metadata, dict) and isinstance(self.metadata, dict):
+            all_metadata_keys = set(saved_metadata) | set(self.metadata)
+            changed_keys = {
+                key for key in all_metadata_keys
+                if saved_metadata.get(key) != self.metadata.get(key)
+            }
+            forbidden_changes = changed_keys - self.mutable_metadata_keys
+            if forbidden_changes:
+                raise ValueError(
+                    "training metadata changed for immutable keys; refusing an unsafe resume: "
+                    f"{sorted(forbidden_changes)}"
+                )
+            self.last_metadata_changes = {
+                key: {"saved": saved_metadata.get(key), "current": self.metadata.get(key)}
+                for key in sorted(changed_keys)
+            }
+        elif saved_metadata != self.metadata:
             raise ValueError("training metadata changed; refusing an unsafe resume")
         self.model.load_state_dict(payload["model"], strict=True)
         self.optimizer.load_state_dict(payload["optimizer"])
