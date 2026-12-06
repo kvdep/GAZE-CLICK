@@ -4,6 +4,8 @@
 
 Статус подключения каждой видеомодели к обучению на EVE: [video_training_readiness.md](models/video_training_readiness.md) и [машиночитаемая таблица](models/video_training_readiness.csv).
 
+Аудит причин больших ошибок и исправления координат EVE: [training_error_diagnosis_2026-12-06.md](models/training_error_diagnosis_2026-12-06.md).
+
 Данный документ является единой точкой навигации по всей исследовательской и инженерной документации проекта `GAZE-CLICK`. Документация строго декомпозирована по смысловым каталогам во избежание дублирования информации.
 
 ---
@@ -88,6 +90,7 @@ docs/
 * [`adapters_and_discrepancies.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/models/adapters_and_discrepancies.md) — инженерный отчет об аудите адаптеров инференса, расхождениях форматов углов (Pitch/Yaw vs Yaw/Pitch) и нормализации.
 * [`ready_models_and_aggregators.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/models/ready_models_and_aggregators.md) — реестр доступных весов, ссылок на HuggingFace, GitHub, ArXiv и агрегаторов.
 * [`autoregressive_gaze_models.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/models/autoregressive_gaze_models.md) — реестр и детальный анализ 14 авторегрессионных моделей взгляда и сканирующих траекторий (2016–2026 гг.).
+* [`training_error_diagnosis_2026-12-06.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/models/training_error_diagnosis_2026-12-06.md) — машинно измеренные причины завышенной ошибки, конвенция EVE pitch/yaw и валидность затронутых запусков.
 * Подкаталоги моделей (`gazetr/`, `idiap/`, `l2cs/`, `mobileone/`, `puregaze/`) содержат исходный код и сопроводительные README авторов.
 
 ---

@@ -54,7 +54,7 @@ def test_eve_target_conversion_applies_inverse_normalization_rotation():
                        [0.0,0.0,1.0]],dtype=np.float64)
     converted=eve_normalized_to_camera_model_target(angles,rotation)
     normalized=np.array([np.cos(angles[0])*np.sin(angles[1]),
-                         -np.sin(angles[0]),
+                         np.sin(angles[0]),
                          np.cos(angles[0])*np.cos(angles[1])])
     expected=rotation.T@normalized
     decoded=np.array([np.cos(converted[0])*np.sin(converted[1]),

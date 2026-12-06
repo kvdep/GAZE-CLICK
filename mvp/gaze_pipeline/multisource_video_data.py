@@ -31,10 +31,12 @@ def synthetic_camera_angles_to_model(pitch_deg, yaw_deg):
 def eve_normalized_to_camera_model_target(gaze_angles, normalization_rotation):
     """Map EVE normalized gaze labels back to the raw camera coordinate frame.
 
-    EVE decodes its labels with a negative y component. Its screen-projection
-    path negates that vector and applies ``R.T``; therefore the model's
-    reverse-ray target in camera coordinates is ``R.T @ v_EVE``. Encode the
-    result using this project's ``+sin(pitch)`` convention.
+    EVE's pitch/yaw decoder is ``(cos(pitch)*sin(yaw), sin(pitch),
+    cos(pitch)*cos(yaw))``. EVE maps the raw camera direction into normalized
+    coordinates with ``R`` and maps predictions back with ``R.T``; its screen
+    projection negates the decoded vector to obtain the eye-to-screen ray.
+    This function keeps the model's reverse-ray target and applies ``R.T``
+    once, without changing only the vertical component.
     """
     angles = np.asarray(gaze_angles, dtype=np.float64)
     rotation = np.asarray(normalization_rotation, dtype=np.float64)
@@ -44,7 +46,7 @@ def eve_normalized_to_camera_model_target(gaze_angles, normalization_rotation):
         raise ValueError('EVE gaze angles and rotations must be finite')
     pitch, yaw = angles[..., 0], angles[..., 1]
     normalized_reverse = np.stack((np.cos(pitch) * np.sin(yaw),
-                                   -np.sin(pitch),
+                                   np.sin(pitch),
                                    np.cos(pitch) * np.cos(yaw)), axis=-1)
     camera_reverse = np.einsum('...ji,...j->...i', rotation, normalized_reverse)
     norm = np.linalg.norm(camera_reverse, axis=-1, keepdims=True)
