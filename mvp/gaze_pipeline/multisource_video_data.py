@@ -9,6 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .augmentation_selection import augment_eye_streams
+from .vision import FaceFrameUnavailableError
 
 
 def synthetic_camera_angles_to_model(pitch_deg, yaw_deg):
@@ -73,9 +74,22 @@ def deterministic_subject_splits(subjects, seed=42, train_fraction=0.8, validati
     }
 
 
+def _empty_face_frame(extractor, with_faces):
+    height, width = map(int, getattr(extractor, 'size', (128, 128)))
+    result = {
+        'patches': np.zeros((2, height, width, 4), dtype=np.uint8),
+        'masks': np.zeros((2, height, width), dtype=np.uint8),
+        'head_angles_rad': np.zeros(2, dtype=np.float32),
+        '_frame_valid': False,
+    }
+    if with_faces:
+        result['face_patch'] = np.zeros((height, width, 3), dtype=np.uint8)
+    return result
+
+
 def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
-               cache_namespace=None, cache_capacity=0):
-    patches, faces, masks, heads = [], [], [], []
+               cache_namespace=None, cache_capacity=0, allow_missing_face_frames=False):
+    patches, faces, masks, heads, frame_validity = [], [], [], [], []
     if not frame_indices:
         raise ValueError('empty frame window')
     previous_index = None
@@ -94,21 +108,36 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
             ok, bgr = cap.read()
             if not ok:
                 raise ValueError(f'cannot decode video frame {frame_index}')
-            processed = extractor(bgr)
-            if frame_cache is not None and cache_capacity > 0:
-                frame_cache[cache_key] = processed
-                frame_cache.move_to_end(cache_key)
-                while len(frame_cache) > cache_capacity:
-                    frame_cache.popitem(last=False)
+            try:
+                processed = extractor(bgr)
+            except FaceFrameUnavailableError:
+                if not allow_missing_face_frames:
+                    raise
+                processed = _empty_face_frame(extractor, with_faces)
+            else:
+                processed['_frame_valid'] = True
         if processed['head_angles_rad'] is None:
-            raise ValueError(f'MediaPipe returned no face pose at frame {frame_index}')
+            if not allow_missing_face_frames:
+                raise FaceFrameUnavailableError(
+                    f'MediaPipe returned no face pose at frame {frame_index}'
+                )
+            processed = _empty_face_frame(extractor, with_faces)
+        if frame_cache is not None and cache_capacity > 0:
+            frame_cache[cache_key] = processed
+            frame_cache.move_to_end(cache_key)
+            while len(frame_cache) > cache_capacity:
+                frame_cache.popitem(last=False)
         patches.append(processed['patches'][..., :3])
         masks.append(processed['masks'])
         heads.append(processed['head_angles_rad'])
+        frame_validity.append(bool(processed.get('_frame_valid', True)))
         if with_faces:
             faces.append(processed['face_patch'])
         previous_index = frame_index
-    return np.asarray(patches), np.asarray(faces), np.asarray(masks), np.asarray(heads)
+    result = (np.asarray(patches), np.asarray(faces), np.asarray(masks), np.asarray(heads))
+    if allow_missing_face_frames:
+        return (*result, np.asarray(frame_validity, dtype=bool))
+    return result
 
 
 class SyntheticOwnVideoDataset(Dataset):
@@ -219,6 +248,7 @@ class SyntheticOwnVideoDataset(Dataset):
                     frame_cache=self.frame_cache,
                     cache_namespace=video_paths[camera_index],
                     cache_capacity=self.frame_cache_capacity,
+                    allow_missing_face_frames=True,
                 )
                 for camera_index, cap in enumerate(caps)
             ]
@@ -229,7 +259,7 @@ class SyntheticOwnVideoDataset(Dataset):
         for time_index, row in rows.iterrows():
             frame_images, frame_faces, frame_masks, frame_heads, frame_targets, frame_valid, frame_centers = [], [], [], [], [], [], []
             for camera_index, (suffix, processed) in enumerate(zip(('leftcam', 'rightcam'), view_results)):
-                camera_patches, camera_faces, camera_masks, camera_heads = processed
+                camera_patches, camera_faces, camera_masks, camera_heads, camera_frame_valid = processed
                 frame_images.extend(camera_patches[time_index])
                 frame_masks.extend(camera_masks[time_index])
                 frame_heads.extend([camera_heads[time_index]] * 2)
@@ -241,7 +271,10 @@ class SyntheticOwnVideoDataset(Dataset):
                     frame_targets.append(synthetic_camera_angles_to_model(pitch, yaw))
                     is_visible = bool(row[f'is_eye_{eye}_visible_{suffix}'])
                     camera_valid = bool(row[f'is_valid_sample_{suffix}'])
-                    frame_valid.append(camera_valid and is_visible and np.isfinite([pitch, yaw]).all())
+                    frame_valid.append(
+                        camera_frame_valid[time_index] and camera_valid and is_visible and
+                        np.isfinite([pitch, yaw]).all()
+                    )
                     frame_centers.append([
                         float(row[f'eye_{eye}_world_{axis}_cm_{suffix}']) * 10.0 for axis in 'xyz'
                     ])
