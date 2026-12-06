@@ -6,8 +6,10 @@ import psutil
 import torch
 
 
-def log_event(folder, source, message):
-    path=Path(folder)/'logs'/'train.log'
+def log_event(folder, source, message, filename='train.log'):
+    if Path(filename).name != filename or not filename.endswith('.log'):
+        raise ValueError('filename must be a plain .log filename')
+    path=Path(folder)/'logs'/filename
     path.parent.mkdir(parents=True,exist_ok=True)
     ram=psutil.Process().memory_info().rss
     vram=torch.cuda.memory_allocated() if torch.cuda.is_available() else 0

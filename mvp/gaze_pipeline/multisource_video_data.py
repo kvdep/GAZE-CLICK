@@ -1,5 +1,6 @@
 """Dataset adapters for SYNTHETIC_OWN videos and still-image gaze corpora."""
 from pathlib import Path
+from collections import OrderedDict
 
 import cv2
 import numpy as np
@@ -72,18 +73,33 @@ def deterministic_subject_splits(subjects, seed=42, train_fraction=0.8, validati
     }
 
 
-def _read_clip(cap, frame_indices, extractor, with_faces):
+def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
+               cache_namespace=None, cache_capacity=0):
     patches, faces, masks, heads = [], [], [], []
     if not frame_indices:
         raise ValueError('empty frame window')
     previous_index = None
     for frame_index in frame_indices:
-        if previous_index is None or int(frame_index) != previous_index + 1:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
-        ok, bgr = cap.read()
-        if not ok:
-            raise ValueError(f'cannot decode video frame {frame_index}')
-        processed = extractor(bgr)
+        frame_index = int(frame_index)
+        cache_key = (str(cache_namespace), frame_index)
+        processed = frame_cache.get(cache_key) if frame_cache is not None else None
+        if processed is not None:
+            frame_cache.move_to_end(cache_key)
+            # A cache hit skips cap.read(); position the decoder for the next
+            # consecutive index so cache hits and misses preserve one sequence.
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index + 1)
+        else:
+            if previous_index is None or frame_index != previous_index + 1:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+            ok, bgr = cap.read()
+            if not ok:
+                raise ValueError(f'cannot decode video frame {frame_index}')
+            processed = extractor(bgr)
+            if frame_cache is not None and cache_capacity > 0:
+                frame_cache[cache_key] = processed
+                frame_cache.move_to_end(cache_key)
+                while len(frame_cache) > cache_capacity:
+                    frame_cache.popitem(last=False)
         if processed['head_angles_rad'] is None:
             raise ValueError(f'MediaPipe returned no face pose at frame {frame_index}')
         patches.append(processed['patches'][..., :3])
@@ -91,7 +107,7 @@ def _read_clip(cap, frame_indices, extractor, with_faces):
         heads.append(processed['head_angles_rad'])
         if with_faces:
             faces.append(processed['face_patch'])
-        previous_index = int(frame_index)
+        previous_index = frame_index
     return np.asarray(patches), np.asarray(faces), np.asarray(masks), np.asarray(heads)
 
 
@@ -100,16 +116,19 @@ class SyntheticOwnVideoDataset(Dataset):
 
     COLUMNS = [
         'subject', 'take_id', 'frame_id', 'timestamp_sec', 'video_file',
+        'por_screen_x_px', 'por_screen_y_px',
+        'target_world_x_cm', 'target_world_y_cm', 'target_world_z_cm',
         'gaze_left_cam_pitch_deg', 'gaze_left_cam_yaw_deg',
         'gaze_right_cam_pitch_deg', 'gaze_right_cam_yaw_deg',
         'eye_left_world_x_cm', 'eye_left_world_y_cm', 'eye_left_world_z_cm',
         'eye_right_world_x_cm', 'eye_right_world_y_cm', 'eye_right_world_z_cm',
+        'eye_left_px_u', 'eye_left_px_v', 'eye_right_px_u', 'eye_right_px_v',
         'is_eye_left_visible', 'is_eye_right_visible', 'is_valid_sample',
     ]
 
     def __init__(self, root, extractor, split='train', subjects=None, length=32, stride=8,
                  frame_step=2, seed=42, augmentation_configs=None, max_augmentations=2,
-                 include_faces=False):
+                 include_faces=False, frame_cache_capacity=128):
         self.root = Path(root)
         self.extractor = extractor
         self.length = int(length)
@@ -120,6 +139,10 @@ class SyntheticOwnVideoDataset(Dataset):
         self.augmentation_configs = augmentation_configs
         self.max_augmentations = int(max_augmentations)
         self.include_faces = bool(include_faces)
+        self.frame_cache_capacity = int(frame_cache_capacity)
+        if self.frame_cache_capacity < 0:
+            raise ValueError('frame_cache_capacity must be non-negative')
+        self.frame_cache = OrderedDict()
         if self.length < 1 or self.stride < 1 or self.frame_step < 1:
             raise ValueError('length, stride, and frame_step must be positive')
 
@@ -140,6 +163,16 @@ class SyntheticOwnVideoDataset(Dataset):
         self.rows['timestamp_delta_sec'] = self.rows['timestamp_sec_leftcam'] - self.rows['timestamp_sec_rightcam']
         if self.rows['timestamp_delta_sec'].abs().max() > 1e-6:
             raise ValueError('left/right SYNTHETIC_OWN timestamps differ by more than 1 microsecond')
+        screen_values_left = self.rows[[
+            'por_screen_x_px_leftcam', 'por_screen_y_px_leftcam',
+            'target_world_x_cm_leftcam', 'target_world_y_cm_leftcam', 'target_world_z_cm_leftcam',
+        ]].to_numpy(dtype=np.float64)
+        screen_values_right = self.rows[[
+            'por_screen_x_px_rightcam', 'por_screen_y_px_rightcam',
+            'target_world_x_cm_rightcam', 'target_world_y_cm_rightcam', 'target_world_z_cm_rightcam',
+        ]].to_numpy(dtype=np.float64)
+        if not np.allclose(screen_values_left, screen_values_right, rtol=0.0, atol=1e-3):
+            raise ValueError('left/right SYNTHETIC_OWN metadata disagree on the target screen label')
 
         self.windows = []
         self.recording_ids = []
@@ -180,7 +213,15 @@ class SyntheticOwnVideoDataset(Dataset):
         centers = []
         try:
             frame_ids = rows['frame_id'].astype(int).tolist()
-            view_results = [_read_clip(cap, frame_ids, self.extractor, self.include_faces) for cap in caps]
+            view_results = [
+                _read_clip(
+                    cap, frame_ids, self.extractor, self.include_faces,
+                    frame_cache=self.frame_cache,
+                    cache_namespace=video_paths[camera_index],
+                    cache_capacity=self.frame_cache_capacity,
+                )
+                for camera_index, cap in enumerate(caps)
+            ]
         finally:
             for cap in caps:
                 cap.release()
@@ -231,6 +272,25 @@ class SyntheticOwnVideoDataset(Dataset):
             'frame_pairs': torch.tensor(frame_pairs, dtype=torch.int64),
             'timestamps': torch.tensor(timestamps, dtype=torch.float64),
             'eye_centers_world_mm': torch.tensor(centers, dtype=torch.float32),
+            'target_world_mm': torch.from_numpy(
+                rows[[
+                    'target_world_x_cm_leftcam',
+                    'target_world_y_cm_leftcam',
+                    'target_world_z_cm_leftcam',
+                ]].to_numpy(dtype=np.float32).copy() * 10.0
+            ),
+            'screen_targets_px': torch.from_numpy(
+                rows[['por_screen_x_px_leftcam', 'por_screen_y_px_leftcam']]
+                .to_numpy(dtype=np.float32).copy()
+            ),
+            'eye_centers_image_px': torch.from_numpy(np.asarray([
+                [
+                    [float(row[f'eye_{eye}_px_{axis}_{suffix}']) for axis in ('u', 'v')]
+                    for suffix in ('leftcam', 'rightcam')
+                    for eye in ('left', 'right')
+                ]
+                for _, row in rows.iterrows()
+            ], dtype=np.float32)),
             'augmentation_seed': seed,
             'augmentation_names': ','.join(selected),
             'recording': self.recording_ids[index],

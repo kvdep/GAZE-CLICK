@@ -63,6 +63,22 @@ def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
     assert "RUN_TRAINING = False" in notebook_source
 
 
+def test_notebook_has_separate_tier2_full_test_inference_section():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    cells = [
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+    ]
+    section = next(source for source in cells if "Tier 2: полная проверка инференса" in source)
+    assert "без градиентов" in section
+    assert "camera_key_alignment.csv" in section
+    runner = next(source for source in cells if "run_tier2_synthetic_test(" in source)
+    assert "RUN_TIER2_TEST_INFERENCE = False" in runner
+    assert "eye_net_author" not in runner
+    assert "models/weights/eve/eve_eyenet_GRU.pt" in runner
+    assert "weights/efficientnet_b3/best.pth" in runner
+
+
 def test_manual_augmentation_lab_writes_the_preset_used_by_training():
     notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     training_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])

@@ -78,6 +78,33 @@ def load_st_gaze_with_adapter(weights, rank=8, alpha=8):
     return STGazeVideo(network,peft=True)
 
 
+def load_st_gaze_author_checkpoint(weights):
+    """Load the complete author ST-Gaze checkpoint for inference without a fresh adapter."""
+    mvp=Path(__file__).resolve().parents[1]
+    repo=mvp/'third_party/st_gaze'
+    if not (repo/'models/st_gaze_net.py').is_file():
+        raise FileNotFoundError('ST-Gaze authors source is missing')
+    existing=sys.modules.get('config')
+    if existing is not None and repo not in Path(getattr(existing,'__file__','')).resolve().parents:
+        raise RuntimeError('another package named config is loaded; start a fresh kernel')
+    if str(repo) not in sys.path:
+        sys.path.insert(0,str(repo))
+    old_argv=sys.argv
+    old_bytecode=sys.dont_write_bytecode
+    try:
+        sys.argv=[str(repo/'training.py')]
+        sys.dont_write_bytecode=True
+        source=importlib.import_module('third_party.st_gaze.models.st_gaze_net')
+    finally:
+        sys.argv=old_argv
+        sys.dont_write_bytecode=old_bytecode
+    network=source.STGazeNet()
+    network.load_state_dict(torch.load(Path(weights),map_location='cpu',weights_only=True),strict=True)
+    for parameter in network.parameters():
+        parameter.requires_grad_(False)
+    return STGazeVideo(network,peft=False)
+
+
 def build_st_gaze_tier(tier, weights=None, rank=8, alpha=8):
     """Build native ST-Gaze Tier 0/1 or load author weights for Tier 2."""
     if tier not in (0,1,2):

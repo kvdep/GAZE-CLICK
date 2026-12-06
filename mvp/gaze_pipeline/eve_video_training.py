@@ -68,12 +68,18 @@ class LowRankAdapter(nn.Module):
         return self.base(x) + self.scale*self.b(self.a(x))
 
 
-def load_pretrained_with_adapter(weights, rank=8, alpha=8):
+def load_eyenet_author_checkpoint(weights):
+    """Load the complete author EyeNet-GRU checkpoint without adding trainable PEFT layers."""
     model = EyeNet()
     checkpoint = torch.load(Path(weights), map_location='cpu', weights_only=True)
     model.load_state_dict(checkpoint, strict=True)
     for parameter in model.parameters():
         parameter.requires_grad_(False)
+    return model
+
+
+def load_pretrained_with_adapter(weights, rank=8, alpha=8):
+    model = load_eyenet_author_checkpoint(weights)
     model.fc_common[0] = LowRankAdapter(model.fc_common[0], rank, alpha)
     return model
 
