@@ -1,5 +1,6 @@
 import csv
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -223,3 +224,26 @@ def test_training_resumes_at_the_next_optimizer_step(tmp_path):
 
     for key, value in full_model.state_dict().items():
         torch.testing.assert_close(value, resumed_model.state_dict()[key], rtol=0, atol=0)
+
+
+def test_restore_preserves_elapsed_wall_clock_for_checkpoint_timer(tmp_path):
+    model = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    loader = _make_tiny_loader()
+    metrics_path = initialize_metrics_csv(tmp_path / "timer.csv", ["step"])
+    manager = TrainingCheckpointManager(
+        tmp_path / "timer-run", model, optimizer, {"train": loader}, {}, interval_seconds=60,
+    )
+    manager.save({"epoch": 0, "next_update_index": 1, "global_step": 1}, metrics_path, "initial")
+
+    payload = torch.load(manager.latest_path, map_location="cpu", weights_only=False)
+    payload["saved_at"] = (datetime.now().astimezone() - timedelta(seconds=120)).isoformat(timespec="seconds")
+    torch.save(payload, manager.latest_path)
+
+    progress = manager.restore(metrics_path=metrics_path)
+    refreshed = manager.maybe_save(progress, metrics_path)
+
+    assert refreshed is not None
+    updated = torch.load(manager.latest_path, map_location="cpu", weights_only=False)
+    assert updated["reason"] == "wall_clock_interval"
+    assert updated["progress"]["checkpoint_delay_seconds"] >= 59

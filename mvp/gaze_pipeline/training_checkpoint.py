@@ -269,5 +269,12 @@ class TrainingCheckpointManager:
             handle.truncate(saved_size)
             handle.flush()
             os.fsync(handle.fileno())
-        self.last_saved_monotonic = time.monotonic()
+        saved_at = datetime.fromisoformat(payload["saved_at"])
+        if saved_at.tzinfo is None:
+            saved_at = saved_at.astimezone()
+        elapsed_wall = max(
+            0.0,
+            (datetime.now().astimezone() - saved_at).total_seconds(),
+        )
+        self.last_saved_monotonic = time.monotonic() - elapsed_wall
         return payload["progress"]
