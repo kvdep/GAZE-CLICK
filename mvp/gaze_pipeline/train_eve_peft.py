@@ -172,6 +172,21 @@ def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
             f.flush()
             log_event(output_csv.parent,'train_multisource',
                       f'epoch={epoch} batch={update_index} source={source} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
+            face_miss_recordings=[]
+            for batch in group:
+                face_flags=batch.get('face_detection_valid')
+                if face_flags is None:
+                    continue
+                flags=torch.as_tensor(face_flags).bool().reshape(-1).tolist()
+                recordings=batch.get('recording')
+                if isinstance(recordings,str):
+                    recordings=[recordings]
+                face_miss_recordings.extend(
+                    str(recording) for recording, detected in zip(recordings,flags) if not detected
+                )
+            if face_miss_recordings:
+                log_event(output_csv.parent,'train_multisource',
+                          f'epoch={epoch} batch={update_index} MediaPipe_face_miss_recordings={face_miss_recordings!r}')
             count+=1
             global_step+=1
             if checkpoint_callback is not None:

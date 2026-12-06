@@ -414,13 +414,28 @@ class PhotoGazeDataset(Dataset):
         bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f'{self.name} image cannot be decoded: {path}')
-        processed = self.extractor(bgr)
+        try:
+            processed = self.extractor(bgr)
+            face_detected = True
+        except FaceFrameUnavailableError:
+            size = getattr(self.extractor, 'size', (128, 128))
+            if np.isscalar(size):
+                height = width = int(size)
+            else:
+                height, width = (int(value) for value in size)
+            processed = {
+                'patches': np.zeros((2, height, width, 3), dtype=np.uint8),
+                'masks': np.zeros((2, height, width), dtype=np.uint8),
+                'head_angles_rad': np.zeros(2, dtype=np.float32),
+                'face_patch': np.zeros((height, width, 3), dtype=np.uint8),
+            }
+            face_detected = False
         if processed['head_angles_rad'] is None:
             raise ValueError(f'MediaPipe returned no pose for {self.name} image: {path}')
         images = processed['patches'][..., :3][None]
         seed = self.seed + self.epoch * len(self) + int(index)
         selected = []
-        if self.augmentation_configs is not None:
+        if face_detected and self.augmentation_configs is not None:
             images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
         images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
         target = np.array([float(row['_pitch_model']), float(row['_yaw_model'])], dtype=np.float32)
@@ -428,7 +443,8 @@ class PhotoGazeDataset(Dataset):
             'images': torch.from_numpy(images),
             'head_angles': torch.from_numpy(np.broadcast_to(processed['head_angles_rad'], (1, 2, 2)).copy()),
             'targets': torch.from_numpy(np.broadcast_to(target, (1, 2, 2)).copy()),
-            'valid': torch.ones((1, 2), dtype=torch.bool),
+            'valid': torch.full((1, 2), face_detected, dtype=torch.bool),
+            'face_detection_valid': torch.tensor(face_detected, dtype=torch.bool),
             'masks': torch.from_numpy(processed['masks'][None]),
             'faces': torch.from_numpy(processed['face_patch'][None, None].transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0),
             'frame_pairs': torch.zeros((1, 2), dtype=torch.int64),

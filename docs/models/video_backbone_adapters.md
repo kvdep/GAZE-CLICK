@@ -91,6 +91,8 @@ CSV из конкретного прогона находится рядом с 
 
 Если FaceLandmarker не находит лицо в отдельном EVE-кадре или кадре `SYNTHETIC_OWN_VIDEO`, либо не возвращает head pose, этот кадр не обрывает запуск: eye crops, маски и pose заполняются нулями; `valid=False` ставится только двум меткам глаз соответствующей камеры. Значит, эти два выхода не входят в gaze-loss, а остальные глаза и кадры окна остаются обучаемыми. Счётчики попыток и пропусков по записям сохраняются в `eve_mediapipe_detection_summary.csv`. RNG и эти счётчики входят в resumable state EVE-записей, чтобы восстановление не сбрасывало аугментации или аудит.
 
+Для фото-наборов MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE действует отдельная обработка: если FaceLandmarker не обнаружил лицо, `PhotoGazeDataset` возвращает нулевые eye/face crops, маски и head pose, ставит `valid=False` для обоих глаз и сохраняет исходную запись и gaze target для аудита. Такой пример не участвует в gaze-loss; его ID записывается в журнал события запуска. Если лицо найдено, но pose отсутствует, загрузчик завершает работу с явной ошибкой вместо подстановки нулевого pose.
+
 Ноутбук по умолчанию оценивает первые 50 последовательных batch каждого val-loader; `validation_summary.csv` сохраняет фактическое число batch и лимит. Полный test не ограничивается и содержит только видеоклипы SYNTHETIC_OWN. `validation_summary.csv` и `test_summary.csv` создаются из `evaluate()`-предсказаний и содержат mean/median/std/p95 угловой ошибки и R² компонент единичного вектора взгляда. `evaluation_scope.json` фиксирует объём val и состав test. Для экранных пикселей нужны проверенные `subject×take_id` camera keys; угловые метрики не преобразуются в экранные без этих ключей.
 
 ## 8. Карта кода
@@ -102,17 +104,19 @@ CSV из конкретного прогона находится рядом с 
 | `mvp/gaze_pipeline/video_backbones.py:1` | пространственный и временной адаптеры, torchvision/YOLO26 энкодеры, веса и pre-head feature maps |
 | `mvp/gaze_pipeline/eve_video_training.py:27–152` | EyeNet-GRU, Tier 0/1/2 builders и gaze-loss |
 | `mvp/gaze_pipeline/eve_video_training.py:154–370` | EVE последовательности, двухкамерные targets, MediaPipe crop validity, состояние per-recording RNG/счётчиков для resume |
+| `mvp/gaze_pipeline/multisource_video_data.py:1–457` | SYNTHETIC_OWN видео и фото-адаптеры, метки, маски и пропуск нераспознанных лиц в статичных фото |
 | `mvp/gaze_pipeline/st_gaze_training.py:1–172` | ST-Gaze: авторские веса, замороженные eye/face encoders и PEFT адаптеры |
 | `mvp/gaze_pipeline/vision.py:22–163` | квадратный crop глаза/брови, маска и типизированный случай, когда FaceLandmarker не может сформировать кадр |
-| `mvp/gaze_pipeline/train_eve_peft.py:95–181` | единая смешанная функция обучения и callback optimizer-step чекпоинтов |
+| `mvp/gaze_pipeline/train_eve_peft.py:95–204` | единая смешанная функция обучения, лог MediaPipe-пропусков и callback optimizer-step чекпоинтов |
 | `mvp/gaze_pipeline/training_checkpoint.py:16–240` | sampler, loader/dataset RNG, audit state, CSV-offset, атомарное сохранение и resume |
 | `mvp/gaze_pipeline/training_metrics.py:1–53` | code-generated angular-error summary из prediction CSV |
 | `mvp/gaze_pipeline/video_backbones.py:1–238` | пространственные/временные адаптеры, torchvision и YOLO26 encoders |
 | `mvp/benchmarks/benchmark_video_backbones.py:1–177` | воспроизводимый forward/backward VRAM и latency benchmark |
 | `mvp/notebooks/video_gaze_peft_training.ipynb`, cells 1, 32, 38, 46, 49, 51, 53 | входы, EVE raw video, backbones/адаптеры, resumable training, val/test CSV и EVE MediaPipe miss-rate summary |
-| `mvp/TESTS/test_video_backbones.py:1–68` | адаптеры, causal-свойство, формы YOLO26 feature maps, EyeNet Tier 1 |
-| `mvp/TESTS/test_training_checkpoint.py:1–184` | sampler, dataset RNG и точное продолжение с следующего optimizer step |
+| `mvp/TESTS/test_video_backbones.py:1–85` | адаптеры, causal-свойство, формы YOLO26 feature maps, EyeNet Tier 1 |
+| `mvp/TESTS/test_training_checkpoint.py:1–249` | sampler, dataset RNG и точное продолжение с следующего optimizer step |
 | `mvp/TESTS/test_eve_video_training.py:153–213` | пропуск MediaPipe на одном кадре инвалидирует только два таргета этой камеры |
+| `mvp/TESTS/test_photo_gaze_face_miss.py:1–121` | лицо не найдено в фото: нулевые crops, невалидные gaze labels, сохранённые target и image metadata; тренер пишет ID в журнал |
 
 ## 9. Источники
 
