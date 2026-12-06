@@ -21,6 +21,7 @@ from torchvision.models.resnet import BasicBlock, ResNet
 from experiments.eve_geometry_audit import audit_timestamp_pairs
 from .augmentation_selection import augment_eye_streams
 from .multisource_video_data import eve_normalized_to_camera_model_target
+from .vision import FaceFrameUnavailableError
 
 
 class EyeNet(nn.Module):
@@ -28,10 +29,21 @@ class EyeNet(nn.Module):
     def __init__(self):
         super().__init__()
         self.cnn_layers = ResNet(BasicBlock, [2, 2, 2, 2], num_classes=128, norm_layer=nn.InstanceNorm2d)
+        self.video_adapter = None
+        self.freeze_spatial_backbone = False
         self.fc_common = nn.Sequential(nn.Linear(130,128), nn.SELU(inplace=True), nn.Linear(128,128))
         self.rnn_cells = nn.ModuleList([nn.GRUCell(128,128)])
         self.fc_to_gaze = nn.Sequential(nn.Linear(128,128), nn.SELU(inplace=True), nn.Linear(128,2,bias=False), nn.Tanh())
         self.fc_to_pupil = nn.Sequential(nn.Linear(128,128), nn.SELU(inplace=True), nn.Linear(128,1), nn.ReLU(inplace=True))
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze_spatial_backbone:
+            if hasattr(self.cnn_layers,'backbone'):
+                self.cnn_layers.backbone.eval()
+            if hasattr(self.cnn_layers,'detector'):
+                self.cnn_layers.detector.eval()
+        return self
 
     def forward(self, images, head_angles):
         if images.ndim != 6 or images.shape[3:] != (3,128,128) or images.shape[2] < 1:
@@ -40,6 +52,8 @@ class EyeNet(nn.Module):
         if head_angles.shape != (b,t,s,2):
             raise ValueError('head_angles must be B,T,S,2')
         features = self.cnn_layers(images.reshape(-1,3,128,128)).reshape(b,t,s,128)
+        if self.video_adapter is not None:
+            features = self.video_adapter(features)
         features = self.fc_common(torch.cat([features,head_angles], dim=-1))
         state = None
         output=[]
@@ -84,7 +98,7 @@ def load_pretrained_with_adapter(weights, rank=8, alpha=8):
     return model
 
 
-def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None):
+def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None, backbone_name='resnet18'):
     """Build EyeNet from scratch, ImageNet backbone, or author gaze weights."""
     if tier not in (0,1,2):
         raise ValueError('EyeNet tier must be 0, 1, or 2')
@@ -94,23 +108,30 @@ def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None):
         return load_pretrained_with_adapter(weights,rank,alpha)
     model=EyeNet()
     if tier==1:
-        from torchvision.models import ResNet18_Weights
+        from .video_backbones import VideoTemporalAdapter, build_video_gaze_encoder
         directory=Path(backbone_dir) if backbone_dir is not None else Path(__file__).resolve().parents[1]/'models/weights/backbones'
         directory.mkdir(parents=True,exist_ok=True)
-        state=torch.hub.load_state_dict_from_url(
-            ResNet18_Weights.DEFAULT.url,
-            model_dir=str(directory),
-            map_location='cpu',
-            check_hash=True,
-            progress=True,
+        encoder,metadata=build_video_gaze_encoder(backbone_name,directory,pretrained=True,output_dim=128)
+        model.cnn_layers=encoder
+        model.video_adapter=VideoTemporalAdapter(feature_dim=128,hidden_dim=256,temporal_kernel=3)
+        model.freeze_spatial_backbone=True
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
+        spatial_adapter_modules=(list(encoder.spatial_adapters) if hasattr(encoder,'spatial_adapters')
+                                 else [encoder.spatial_adapter])
+        feature_projection_modules=([encoder.projections,encoder.fusion] if hasattr(encoder,'projections')
+                                    else [encoder.projection])
+        for module in (*spatial_adapter_modules,*feature_projection_modules,model.video_adapter,
+                       model.fc_common,model.rnn_cells,model.fc_to_gaze):
+            for parameter in module.parameters():
+                parameter.requires_grad_(True)
+        model._backbone_metadata=metadata
+        model._peft_adapter_parameters=sum(
+            parameter.numel() for module in (*spatial_adapter_modules,model.video_adapter)
+            for parameter in module.parameters() if parameter.requires_grad
         )
-        target=model.cnn_layers.state_dict()
-        compatible={name:value for name,value in state.items()
-                    if name in target and target[name].shape==value.shape and not name.startswith('fc.')}
-        if not compatible:
-            raise ValueError('ImageNet ResNet-18 checkpoint has no compatible EyeNet backbone tensors')
-        model.cnn_layers.load_state_dict(compatible,strict=False)
-        model._backbone_tensors_loaded=len(compatible)
+        model._backbone_tensors_loaded=len(encoder.state_dict())
+        return model
     for parameter in model.parameters():
         parameter.requires_grad_(True)
     return model
@@ -150,6 +171,8 @@ class EVESequence(Dataset):
         self.eye_extractor=eye_extractor
         self.eve_zip=Path(eve_zip) if eve_zip is not None else None
         self.raw_cache_dir=Path(raw_cache_dir) if raw_cache_dir is not None else None
+        self.mediapipe_frame_attempts=0
+        self.mediapipe_frame_misses=0
         self.augmentation_configs=augmentation_configs
         self.max_augmentations=max_augmentations
         self.random=np.random.default_rng(seed)
@@ -239,6 +262,22 @@ class EVESequence(Dataset):
     def __len__(self):
         return len(self.windows)
 
+    def training_state_dict(self):
+        """Persist EVE's per-recording augmentation RNG and preprocessing audit counters."""
+        return {
+            "format_version": 1,
+            "augmentation_rng": self.random.bit_generator.state,
+            "mediapipe_frame_attempts": int(self.mediapipe_frame_attempts),
+            "mediapipe_frame_misses": int(self.mediapipe_frame_misses),
+        }
+
+    def load_training_state_dict(self, state):
+        if state.get("format_version") != 1:
+            raise ValueError("unsupported EVE dataset state format")
+        self.random.bit_generator.state = state["augmentation_rng"]
+        self.mediapipe_frame_attempts = int(state["mediapipe_frame_attempts"])
+        self.mediapipe_frame_misses = int(state["mediapipe_frame_misses"])
+
     def __getitem__(self,index):
         images=[]; faces=[]; angles=[]; targets=[]; valid=[]; masks=[]
         video_paths=([self._raw_video_path(i) for i in range(2)] if self.image_source=='mediapipe_raw'
@@ -254,14 +293,30 @@ class EVESequence(Dataset):
                     cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
                     ok,frame=cap.read()
                     if not ok: raise ValueError(f'cannot read frame {frame_id}')
+                    camera_frame_valid=True
                     if self.image_source=='mediapipe_raw':
-                        view=self.eye_extractor(frame)
-                        if view['head_angles_rad'] is None:
-                            raise ValueError('MediaPipe FaceLandmarker did not return head pose')
-                        frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
-                        frame_masks.extend([view['masks'][e] for e in range(2)])
-                        frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
-                        if self.include_faces: frame_faces.append(view['face_patch'])
+                        self.mediapipe_frame_attempts+=1
+                        try:
+                            view=self.eye_extractor(frame)
+                            if view['head_angles_rad'] is None:
+                                raise FaceFrameUnavailableError('MediaPipe did not return head pose')
+                        except FaceFrameUnavailableError:
+                            self.mediapipe_frame_misses+=1
+                            camera_frame_valid=False
+                            crop_height,crop_width=self.eye_extractor.size
+                            empty_crop=np.zeros((crop_height,crop_width,3),dtype=np.uint8)
+                            empty_mask=np.zeros((crop_height,crop_width),dtype=np.uint8)
+                            empty_head=np.zeros(2,dtype=np.float32)
+                            frame_images.extend([empty_crop.copy(),empty_crop.copy()])
+                            frame_masks.extend([empty_mask.copy(),empty_mask.copy()])
+                            frame_head.extend([empty_head.copy(),empty_head.copy()])
+                            if self.include_faces:
+                                frame_faces.append(np.zeros((crop_height,crop_width,3),dtype=np.uint8))
+                        else:
+                            frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
+                            frame_masks.extend([view['masks'][e] for e in range(2)])
+                            frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
+                            if self.include_faces: frame_faces.append(view['face_patch'])
                     else:
                         frame=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
                         frame=cv2.resize(frame,(256,128),interpolation=cv2.INTER_LINEAR)
@@ -277,7 +332,7 @@ class EVESequence(Dataset):
                     for eye in ('left','right'):
                         gaze_valid=bool(camera[f'{eye}_g_tobii_valid'][frame_id])
                         if self.image_source=='mediapipe_raw':
-                            gaze_valid=gaze_valid and bool(camera[f'{eye}_R_valid'][frame_id])
+                            gaze_valid=gaze_valid and camera_frame_valid and bool(camera[f'{eye}_R_valid'][frame_id])
                             if gaze_valid:
                                 gaze_target=eve_normalized_to_camera_model_target(
                                     camera[f'{eye}_g_tobii'][frame_id],camera[f'{eye}_R'][frame_id])

@@ -1,0 +1,273 @@
+"""Stateful sampling and atomic, resumable checkpoints for video training."""
+from __future__ import annotations
+
+import os
+import random
+import time
+import csv
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import Sampler
+
+
+class StatefulRandomSampler(Sampler[int]):
+    """Random sampler whose exact permutation and consumed position can be restored."""
+
+    def __init__(self, data_source, seed: int = 0, shuffle: bool = True):
+        self.data_source = data_source
+        self.seed = int(seed)
+        self.shuffle = bool(shuffle)
+        self.epoch = 0
+        self.generator = torch.Generator().manual_seed(self.seed)
+        self.permutation: torch.Tensor | None = None
+        self.position = 0
+
+    def __len__(self):
+        return len(self.data_source)
+
+    def set_epoch(self, epoch: int):
+        self.epoch = int(epoch)
+        self.generator.manual_seed(self.seed + self.epoch)
+        self.permutation = None
+        self.position = 0
+
+    def __iter__(self):
+        size = len(self.data_source)
+        if self.permutation is None:
+            if self.shuffle:
+                self.permutation = torch.randperm(size, generator=self.generator)
+            else:
+                self.permutation = torch.arange(size)
+            self.position = 0
+        while self.position < size:
+            index = int(self.permutation[self.position])
+            self.position += 1
+            yield index
+        self.permutation = None
+        self.position = 0
+
+    def state_dict(self):
+        return {
+            "seed": self.seed,
+            "shuffle": self.shuffle,
+            "epoch": self.epoch,
+            "dataset_size": len(self.data_source),
+            "permutation": None if self.permutation is None else self.permutation.clone(),
+            "position": self.position,
+            "generator_state": self.generator.get_state(),
+        }
+
+    def load_state_dict(self, state):
+        expected = (self.seed, self.shuffle, len(self.data_source))
+        actual = (int(state["seed"]), bool(state["shuffle"]), int(state["dataset_size"]))
+        if actual != expected:
+            raise ValueError(f"sampler configuration changed: expected {expected}, got {actual}")
+        permutation = state["permutation"]
+        if permutation is not None:
+            permutation = torch.as_tensor(permutation, dtype=torch.int64).cpu()
+            if permutation.numel() != len(self.data_source):
+                raise ValueError("saved sampler permutation has the wrong length")
+            position = int(state["position"])
+            if not 0 <= position <= len(self.data_source):
+                raise ValueError("saved sampler position is out of range")
+            if sorted(permutation.tolist()) != list(range(len(self.data_source))):
+                raise ValueError("saved sampler permutation is invalid")
+        self.epoch = int(state["epoch"])
+        self.permutation = permutation
+        self.position = int(state["position"])
+        self.generator.set_state(state["generator_state"])
+
+
+def loader_state_dict(loaders):
+    states = {}
+    for name, loader in loaders.items():
+        sampler = loader.sampler
+        if not hasattr(sampler, "state_dict"):
+            raise TypeError(f"loader {name!r} must use a stateful sampler for exact resume")
+        states[name] = {
+            "sampler": sampler.state_dict(),
+            "loader_generator": None if loader.generator is None else loader.generator.get_state(),
+            "dataset_state": _capture_dataset_state(loader.dataset),
+        }
+    return states
+
+
+def _capture_dataset_state(dataset):
+    children = getattr(dataset, "datasets", None)
+    if children is not None:
+        return {"kind": "children", "states": [_capture_dataset_state(child) for child in children]}
+    state_fn = getattr(dataset, "training_state_dict", None)
+    if state_fn is None:
+        return None
+    return {"kind": "stateful", "state": state_fn()}
+
+
+def _restore_dataset_state(dataset, saved):
+    if saved is None:
+        return
+    if saved["kind"] == "children":
+        children = getattr(dataset, "datasets", None)
+        if children is None or len(children) != len(saved["states"]):
+            raise ValueError("checkpoint dataset child structure differs from the current loader")
+        for child, child_state in zip(children, saved["states"]):
+            _restore_dataset_state(child, child_state)
+        return
+    if saved["kind"] == "stateful":
+        restore_fn = getattr(dataset, "load_training_state_dict", None)
+        if restore_fn is None:
+            raise ValueError("checkpoint contains dataset state but the current dataset cannot restore it")
+        restore_fn(saved["state"])
+        return
+    raise ValueError(f"unknown checkpoint dataset state kind: {saved['kind']}")
+
+
+def _dataset_has_training_state(dataset):
+    children = getattr(dataset, "datasets", None)
+    if children is not None:
+        return any(_dataset_has_training_state(child) for child in children)
+    return callable(getattr(dataset, "training_state_dict", None))
+
+
+def restore_loader_states(loaders, states):
+    if set(loaders) != set(states):
+        raise ValueError("checkpoint loader names do not match the current training loaders")
+    for name, loader in loaders.items():
+        if not hasattr(loader.sampler, "load_state_dict"):
+            raise TypeError(f"loader {name!r} must use a stateful sampler for exact resume")
+        loader.sampler.load_state_dict(states[name]["sampler"])
+        generator_state = states[name]["loader_generator"]
+        if generator_state is not None:
+            if loader.generator is None:
+                raise ValueError(f"loader {name!r} no longer has a generator")
+            loader.generator.set_state(generator_state)
+        if "dataset_state" in states[name]:
+            _restore_dataset_state(loader.dataset, states[name]["dataset_state"])
+        elif (_dataset_has_training_state(loader.dataset) and
+              int(states[name]["sampler"].get("position", 0)) > 0):
+            raise ValueError(f"checkpoint lacks exact dataset RNG state for loader {name!r}")
+
+
+def capture_rng_state():
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def restore_rng_state(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch_cpu"])
+    if state["torch_cuda"]:
+        if not torch.cuda.is_available() or len(state["torch_cuda"]) != torch.cuda.device_count():
+            raise RuntimeError("CUDA device count differs from the saved training run")
+        torch.cuda.set_rng_state_all(state["torch_cuda"])
+
+
+def initialize_metrics_csv(path: str | Path, fieldnames):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with path.open("x", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerow(fieldnames)
+            handle.flush()
+            os.fsync(handle.fileno())
+    return path
+
+
+class TrainingCheckpointManager:
+    """Save complete optimizer-boundary state every interval and at epoch ends."""
+
+    def __init__(self, run_dir, model, optimizer, loaders, metadata, interval_seconds=900):
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.model = model
+        self.optimizer = optimizer
+        self.loaders = loaders
+        self.metadata = metadata
+        self.interval_seconds = float(interval_seconds)
+        if self.interval_seconds <= 0:
+            raise ValueError("interval_seconds must be positive")
+        self.last_saved_monotonic = time.monotonic()
+        self.latest_path = self.run_dir / "latest_resume.pt"
+
+    def _atomic_torch_save(self, payload, destination):
+        destination = Path(destination)
+        temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                torch.save(payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, destination)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def save(self, progress, metrics_path, reason):
+        metrics_path = Path(metrics_path)
+        metrics_size = metrics_path.stat().st_size
+        payload = {
+            "format_version": 1,
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "loaders": loader_state_dict(self.loaders),
+            "rng": capture_rng_state(),
+            "metadata": self.metadata,
+            "progress": dict(progress),
+            "metrics_path": str(metrics_path.resolve()),
+            "metrics_size": metrics_size,
+            "reason": str(reason),
+            "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        snapshot = self.run_dir / f"checkpoint_{stamp}_step{int(progress['global_step']):09d}.pt"
+        self._atomic_torch_save(payload, snapshot)
+        self._atomic_torch_save(payload, self.latest_path)
+        if reason in ("initial", "wall_clock_interval"):
+            self.last_saved_monotonic = time.monotonic()
+        return snapshot
+
+    def maybe_save(self, progress, metrics_path):
+        elapsed = time.monotonic() - self.last_saved_monotonic
+        if elapsed < self.interval_seconds:
+            return None
+        progress = dict(progress)
+        progress["checkpoint_delay_seconds"] = max(0.0, elapsed - self.interval_seconds)
+        return self.save(progress, metrics_path, reason="wall_clock_interval")
+
+    def restore(self, path=None, metrics_path=None, map_location="cpu"):
+        path = self.latest_path if path is None else Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        payload = torch.load(path, map_location=map_location, weights_only=False)
+        if payload.get("format_version") != 1:
+            raise ValueError("unsupported resume checkpoint format")
+        if payload.get("metadata") != self.metadata:
+            raise ValueError("training metadata changed; refusing an unsafe resume")
+        self.model.load_state_dict(payload["model"], strict=True)
+        self.optimizer.load_state_dict(payload["optimizer"])
+        restore_loader_states(self.loaders, payload["loaders"])
+        restore_rng_state(payload["rng"])
+        target_metrics = Path(metrics_path or payload["metrics_path"])
+        if str(target_metrics.resolve()) != payload["metrics_path"]:
+            raise ValueError("metrics CSV path changed; refusing to append a resumed run elsewhere")
+        saved_size = int(payload["metrics_size"])
+        if not target_metrics.exists():
+            if saved_size:
+                raise FileNotFoundError(target_metrics)
+            target_metrics.touch()
+        with target_metrics.open("r+b") as handle:
+            current_size = handle.seek(0, os.SEEK_END)
+            if current_size < saved_size:
+                raise ValueError("metrics CSV is shorter than its checkpoint offset")
+            handle.truncate(saved_size)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self.last_saved_monotonic = time.monotonic()
+        return payload["progress"]

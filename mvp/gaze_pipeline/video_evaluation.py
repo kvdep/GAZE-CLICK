@@ -274,12 +274,14 @@ def _vector_r2(target_vectors, prediction_vectors):
 def _metric_row(model_name, unique_rows, total_windows, successful_windows,
                 failed_windows, forward_times_ms, checkpoint_path, checkpoint_hash):
     valid = unique_rows[unique_rows['target_valid']].copy()
-    target_angles = torch.as_tensor(
-        valid[['target_pitch_rad', 'target_yaw_rad']].to_numpy(dtype=np.float64)
-    )
-    predicted_angles = torch.as_tensor(
-        valid[['prediction_pitch_rad', 'prediction_yaw_rad']].to_numpy(dtype=np.float64)
-    )
+    target_angles = torch.as_tensor(np.array(
+        valid[['target_pitch_rad', 'target_yaw_rad']].to_numpy(dtype=np.float64),
+        dtype=np.float64, copy=True,
+    ))
+    predicted_angles = torch.as_tensor(np.array(
+        valid[['prediction_pitch_rad', 'prediction_yaw_rad']].to_numpy(dtype=np.float64),
+        dtype=np.float64, copy=True,
+    ))
     target_vectors = pitchyaw_to_vector(target_angles).numpy()
     prediction_vectors = pitchyaw_to_vector(predicted_angles).numpy()
     errors = valid['error_deg'].to_numpy(dtype=np.float64)

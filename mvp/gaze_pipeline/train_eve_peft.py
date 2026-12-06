@@ -3,6 +3,7 @@ import argparse
 import csv
 import itertools
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -92,13 +93,20 @@ def build_source_schedule(source_mix, steps, seed=42):
 
 
 def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
-                      source_mix, steps, accumulation_steps=1, seed=42, use_faces=False):
+                      source_mix, steps, accumulation_steps=1, seed=42, use_faces=False,
+                      start_update_index=0, global_step_start=0, checkpoint_callback=None):
     """Train one optimizer epoch from separate source loaders with exact source quotas."""
     if not loaders or set(loaders) != set(source_mix):
         raise ValueError('loaders and source_mix must contain the same non-empty source names')
     if accumulation_steps < 1:
         raise ValueError('accumulation_steps must be positive')
     schedule,source_updates=build_source_schedule(source_mix,steps,seed+epoch)
+    if not 0 <= start_update_index <= len(schedule):
+        raise ValueError('start_update_index is outside the source schedule')
+    if start_update_index == 0:
+        for loader in loaders.values():
+            if hasattr(loader.sampler,'set_epoch'):
+                loader.sampler.set_epoch(epoch)
     iterators={name:iter(loader) for name,loader in loaders.items()}
 
     model.train()
@@ -106,10 +114,12 @@ def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
     output_csv.parent.mkdir(parents=True,exist_ok=True)
     new_file=not output_csv.exists()
     count=0
+    global_step=int(global_step_start)
     with output_csv.open('a',newline='',encoding='utf-8') as f:
         writer=csv.DictWriter(f,fieldnames=['epoch','batch','source','loss','valid_labels','micro_batches','augmentation_seeds','augmentation_names','recordings'])
         if new_file: writer.writeheader()
-        for update_index,source in enumerate(schedule):
+        for update_index in range(start_update_index,len(schedule)):
+            source=schedule[update_index]
             group=[]
             for _ in range(accumulation_steps):
                 try:
@@ -163,6 +173,17 @@ def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
             log_event(output_csv.parent,'train_multisource',
                       f'epoch={epoch} batch={update_index} source={source} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
             count+=1
+            global_step+=1
+            if checkpoint_callback is not None:
+                os.fsync(f.fileno())
+                checkpoint_callback({
+                    'epoch':epoch,
+                    'next_update_index':update_index+1,
+                    'global_step':global_step,
+                    'last_source':source,
+                    'last_loss':weighted_loss,
+                    'metrics_offset':f.tell(),
+                })
     return {'optimizer_steps':count,'source_updates':source_updates}
 
 

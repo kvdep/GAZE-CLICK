@@ -6,11 +6,13 @@ import pytest
 import torch
 import csv
 import numpy as np
+import h5py
 from torch.utils.data import DataLoader
 
 MVP=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(MVP))
 from gaze_pipeline.eve_video_training import EVESequence, EyeNet, gaze_loss, load_pretrained_with_adapter, make_eve_dataset
+from gaze_pipeline.vision import FaceFrameUnavailableError
 from gaze_pipeline.multisource_video_data import (
     eve_normalized_to_camera_model_target,
     synthetic_camera_angles_to_model,
@@ -146,6 +148,67 @@ def test_pairing_allows_missing_frame_numbers_without_reusing_frames():
     assert dataset.windows
     assert all(all(a[0]<b[0] and a[1]<b[1] for a,b in zip(window,window[1:])) for window in dataset.windows)
     assert any(any(b[0]-a[0]>1 or b[1]-a[1]>1 for a,b in zip(window,window[1:])) for window in dataset.windows)
+
+
+def test_mediapipe_miss_invalidates_only_that_camera_frame(tmp_path,monkeypatch):
+    folder=tmp_path/'train01'/'recording'
+    folder.mkdir(parents=True)
+    frame_count=3
+    timestamps=np.arange(frame_count,dtype=np.int64)
+    np.savetxt(folder/'webcam_l.timestamps.txt',timestamps,fmt='%d')
+    np.savetxt(folder/'webcam_r.timestamps.txt',timestamps,fmt='%d')
+    for camera_name in ('webcam_l','webcam_r'):
+        (folder/f'{camera_name}.mp4').touch()
+        with h5py.File(folder/f'{camera_name}.h5','w') as h5:
+            for eye in ('left','right'):
+                for suffix,width in (('h',2),('g_tobii',2),('R',3)):
+                    group=h5.create_group(f'{eye}_{suffix}')
+                    if suffix=='R':
+                        values=np.repeat(np.eye(3,dtype=np.float32)[None],frame_count,axis=0)
+                    else:
+                        values=np.zeros((frame_count,width),dtype=np.float32)
+                    group.create_dataset('data',data=values)
+                    group.create_dataset('validity',data=np.ones(frame_count,dtype=bool))
+
+    class FakeCapture:
+        def __init__(self,path):
+            self.camera_offset=10 if 'webcam_r' in str(path) else 0
+            self.frame_index=0
+        def isOpened(self): return True
+        def set(self,property_id,value):
+            self.frame_index=int(value)
+            return True
+        def read(self):
+            value=self.frame_index+self.camera_offset
+            return True,np.full((8,8,3),value,dtype=np.uint8)
+        def release(self): pass
+
+    class FakeExtractor:
+        size=(128,128)
+        def __call__(self,bgr):
+            if bgr[0,0,0]==1:
+                raise FaceFrameUnavailableError('test face miss')
+            value=int(bgr[0,0,0])
+            patches=np.full((2,128,128,4),value,dtype=np.uint8)
+            masks=np.full((2,128,128),255,dtype=np.uint8)
+            return {
+                'patches':patches,'masks':masks,
+                'head_angles_rad':np.array([0.1,0.2],dtype=np.float32),
+            }
+
+    monkeypatch.setattr('gaze_pipeline.eve_video_training.cv2.VideoCapture',FakeCapture)
+    dataset=EVESequence(folder,length=2,stride=1,image_source='mediapipe_raw',
+                        eye_extractor=FakeExtractor(),raw_cache_dir=tmp_path/'raw_cache')
+    sample=dataset[0]
+
+    assert dataset.mediapipe_frame_attempts==4
+    assert dataset.mediapipe_frame_misses==1
+    assert sample['valid'][1,:2].tolist()==[False,False]
+    assert sample['valid'][1,2:].tolist()==[True,True]
+    assert torch.isnan(sample['targets'][1,:2]).all()
+    assert torch.all(sample['images'][1,:2]==-1.0)
+    assert torch.all(sample['masks'][1,:2]==0)
+    assert torch.all(sample['head_angles'][1,:2]==0)
 
 
 @pytest.mark.skipif(not DATA.exists() or not ST_WEIGHTS.exists(),reason='EVE sample or ST-Gaze checkpoint unavailable')

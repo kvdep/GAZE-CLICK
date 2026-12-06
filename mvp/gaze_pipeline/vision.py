@@ -19,6 +19,10 @@ BROWS = {
 }
 
 
+class FaceFrameUnavailableError(ValueError):
+    """The detector could not produce landmarks needed by a video frame."""
+
+
 def square_eye_crop(image_rgb, landmarks_px, side, size=(128, 128), context_scale=1.2):
     """Crop eye and eyebrow into a square without rotating away gaze geometry."""
     if side not in CONTOURS:
@@ -149,7 +153,7 @@ class Eyes:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         result = self.detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
         if not result.face_landmarks:
-            raise ValueError("MediaPipe did not detect a face")
+            raise FaceFrameUnavailableError("MediaPipe did not detect a face")
         landmarks = np.array(
             [[point.x * width, point.y * height] for point in result.face_landmarks[0]],
             dtype=np.float64,
