@@ -95,6 +95,10 @@ CSV из конкретного прогона находится рядом с 
 
 Ноутбук по умолчанию оценивает первые 50 последовательных batch каждого val-loader; `validation_summary.csv` сохраняет фактическое число batch и лимит. Полный test не ограничивается и содержит только видеоклипы SYNTHETIC_OWN. `validation_summary.csv` и `test_summary.csv` создаются из `evaluate()`-предсказаний и содержат mean/median/std/p95 угловой ошибки и R² компонент единичного вектора взгляда. `evaluation_scope.json` фиксирует объём val и состав test. Для экранных пикселей нужны проверенные `subject×take_id` camera keys; угловые метрики не преобразуются в экранные без этих ключей.
 
+Сырой evaluator записывает каждое вхождение кадра в окно. При `T=32`, stride `16` большинство кадров попадает в два окна, поэтому сырая метрика дважды учитывает их. `deduplicate_video_predictions.py` заново строит состав окон по SYNTHETIC_OWN metadata, сверяет число записей с числом вхождений и оставляет для каждой пары `recording×frame×stream` прогноз с максимальным `min(t, T-1-t)`. Исходный CSV не изменяется. Отдельно создаются `test_synthetic_own_video_unique_central_context.csv` и `test_synthetic_own_video_unique_central_context_summary.csv`; это метрика на уникальных кадрах, сопоставимая с протоколом Tier 2.
+
+Чекпоинт тренера сохраняет optimizer, состояние loaders/samplers, RNG и позицию CSV на safe point после optimizer step; его интервал — 300 секунд. Независимый `checkpoint_watchdog.py` по настенным часам раз в 900 секунд копирует последний полностью записанный чекпоинт в отдельный файл и пишет JSON receipt с SHA-256 и global step. Если обучение за этот интервал не завершило новый optimizer step, копия содержит последний завершённый шаг; повтор одинакового состояния допускается. Этим файлом можно продолжить обучение через `RESUME_CHECKPOINT`.
+
 ## 8. Карта кода
 
 Номера строк ниже относятся к состоянию после этого изменения.
@@ -110,6 +114,8 @@ CSV из конкретного прогона находится рядом с 
 | `mvp/gaze_pipeline/train_eve_peft.py:95–204` | единая смешанная функция обучения, лог MediaPipe-пропусков и callback optimizer-step чекпоинтов |
 | `mvp/gaze_pipeline/training_checkpoint.py:16–240` | sampler, loader/dataset RNG, audit state, CSV-offset, атомарное сохранение и resume |
 | `mvp/gaze_pipeline/training_metrics.py:1–53` | code-generated angular-error summary из prediction CSV |
+| `mvp/gaze_pipeline/deduplicate_video_predictions.py:1–195` | точное восстановление test-window membership и выбор одного центрального предсказания на кадр и поток |
+| `mvp/gaze_pipeline/checkpoint_watchdog.py:1–192` | независимые wall-clock recovery snapshots и SHA-256 receipt для последнего завершённого trainer checkpoint |
 | `mvp/gaze_pipeline/video_backbones.py:1–238` | пространственные/временные адаптеры, torchvision и YOLO26 encoders |
 | `mvp/benchmarks/benchmark_video_backbones.py:1–177` | воспроизводимый forward/backward VRAM и latency benchmark |
 | `mvp/notebooks/video_gaze_peft_training.ipynb`, cells 1, 32, 38, 46, 49, 51, 53 | входы, EVE raw video, backbones/адаптеры, resumable training, val/test CSV и EVE MediaPipe miss-rate summary |
@@ -117,6 +123,8 @@ CSV из конкретного прогона находится рядом с 
 | `mvp/TESTS/test_training_checkpoint.py:1–249` | sampler, dataset RNG и точное продолжение с следующего optimizer step |
 | `mvp/TESTS/test_eve_video_training.py:153–213` | пропуск MediaPipe на одном кадре инвалидирует только два таргета этой камеры |
 | `mvp/TESTS/test_photo_gaze_face_miss.py:1–121` | лицо не найдено в фото: нулевые crops, невалидные gaze labels, сохранённые target и image metadata; тренер пишет ID в журнал |
+| `mvp/TESTS/test_deduplicate_video_predictions.py:1–65` | проверка выбора наиболее центрального окна и отказа при несовпадении числа окон и строк CSV |
+| `mvp/TESTS/test_checkpoint_watchdog.py:1–92` | проверка атомарной побайтной копии и таймера с интервалом 900 секунд |
 
 ## 9. Источники
 
