@@ -58,6 +58,19 @@ def eve_normalized_to_camera_model_target(gaze_angles, normalization_rotation):
     return np.stack((model_pitch, model_yaw), axis=-1).astype(np.float32)
 
 
+def photo_gaze_angles_to_model(pitch_rad, yaw_rad, pitch_sign=1.0):
+    """Apply the source-verified pitch sign while preserving radians and yaw."""
+    pitch = np.asarray(pitch_rad, dtype=np.float64)
+    yaw = np.asarray(yaw_rad, dtype=np.float64)
+    sign = float(pitch_sign)
+    if sign not in (-1.0, 1.0):
+        raise ValueError('pitch_sign must be either -1.0 or 1.0')
+    if not np.isfinite(pitch).all() or not np.isfinite(yaw).all():
+        raise ValueError('photo gaze angles must be finite')
+    transformed_pitch, transformed_yaw = np.broadcast_arrays(pitch * sign, yaw)
+    return np.stack((transformed_pitch, transformed_yaw), axis=-1).astype(np.float32)
+
+
 def deterministic_subject_splits(subjects, seed=42, train_fraction=0.8, validation_fraction=0.1):
     """Make a reproducible participant split and return each exact subject list."""
     subjects = sorted({str(subject) for subject in subjects})
@@ -338,12 +351,13 @@ class SyntheticOwnVideoDataset(Dataset):
 
 
 class PhotoGazeDataset(Dataset):
-    """Single-image gaze samples; temporal models receive T=1 for this source."""
+    """Single-image gaze samples with a declared pitch convention; models receive T=1."""
 
     def __init__(self, name, metadata_path, image_root, image_path_column, subject_column,
                  pitch_column, yaw_column, extractor, split='train', seed=42,
                  subject_path_column=None, subject_split=None, augmentation_configs=None,
-                 max_augmentations=2, max_abs_pitch=np.pi / 2, max_abs_yaw=np.pi / 2):
+                 max_augmentations=2, max_abs_pitch=np.pi / 2, max_abs_yaw=np.pi / 2,
+                 pitch_sign=1.0):
         self.name = str(name)
         self.image_root = Path(image_root)
         self.image_path_column = image_path_column
@@ -353,6 +367,9 @@ class PhotoGazeDataset(Dataset):
         self.max_augmentations = int(max_augmentations)
         self.seed = int(seed)
         self.epoch = 0
+        self.pitch_sign = float(pitch_sign)
+        if self.pitch_sign not in (-1.0, 1.0):
+            raise ValueError('pitch_sign must be either -1.0 or 1.0')
         if isinstance(metadata_path, pd.DataFrame):
             data = metadata_path.copy()
         else:
@@ -440,7 +457,9 @@ class PhotoGazeDataset(Dataset):
         if face_detected and self.augmentation_configs is not None:
             images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
         images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
-        target = np.array([float(row['_pitch_model']), float(row['_yaw_model'])], dtype=np.float32)
+        target = photo_gaze_angles_to_model(
+            float(row['_pitch_model']), float(row['_yaw_model']), self.pitch_sign,
+        )
         return {
             'images': torch.from_numpy(images),
             'head_angles': torch.from_numpy(np.broadcast_to(processed['head_angles_rad'], (1, 2, 2)).copy()),

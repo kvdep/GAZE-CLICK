@@ -60,7 +60,22 @@ def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
     assert "class EVESequence" in eve_training
     assert "class SyntheticOwnVideoDataset" in multisource
     assert "class PhotoGazeDataset" in multisource
+    assert "def photo_gaze_angles_to_model(" in multisource
     assert "RUN_TRAINING = False" in notebook_source
+
+
+def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    notebook_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+
+    assert '"COLUMBIAGAZE": {' in notebook_source
+    assert '"RTGENE": {' in notebook_source
+    assert '"pitch_sign": -1.0' in notebook_source
+    assert '"pitch_sign": 1.0' in notebook_source
+    assert 'pitch_sign=spec["pitch_sign"]' in notebook_source
+    assert '"photo_pitch_signs"' in notebook_source
+    assert "source_angle_convention_audit.csv" in notebook_source
+    assert '"p95_reverse_vector_error_deg"].max() < 1e-3' in notebook_source
 
 
 def test_notebook_has_separate_tier2_full_test_inference_section():
