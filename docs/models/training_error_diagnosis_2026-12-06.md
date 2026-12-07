@@ -194,6 +194,20 @@ Tier 2 значения получены inference авторских весов
 
 `R²` проекта здесь — среднее трёх компонентных R² по единичным gaze-векторам `(x,y,z)`, а не коэффициент корреляции Пирсона. Угловой baseline вычисляется направлением нормированного среднего целевого вектора. Нельзя считать строки Sheet сравнимыми с результатами статей без совпадения split, crop, источника и протокола оценки.
 
+### Выходы всех проверенных моделей против константного прогноза
+
+Для каждого из пяти prediction CSV повторно посчитаны единичные gaze-векторы, средняя угловая ошибка, направление константного прогноза по нормированному среднему target-вектору и разброс предсказанных pitch/yaw. Результаты полностью рассчитаны кодом и сохранены в `mvp/experiments/metric_audits/20261207_recheck_current_metrics/model_output_collapse_diagnostics.csv`.
+
+| Модель | Mean модели | Mean baseline | Модель − baseline | Std pitch: pred / target | Std yaw: pred / target |
+|---|---:|---:|---:|---:|---:|
+| EyeNet-GRU, Tier 2 | 20,584900° | 13,916392° | +6,668509° | 6,806 / 4,236° | 15,980 / 15,355° |
+| ST-Gaze, Tier 2 | 23,055537° | 13,916392° | +9,139145° | 4,929 / 4,236° | 17,294 / 15,355° |
+| EyeNet-GRU, YOLO26n, Tier 1 | 17,744856° | 13,916392° | +3,828464° | 0,471 / 4,236° | 1,217 / 15,355° |
+| EyeNet-GRU, YOLO26s, Tier 1 | 15,913159° | 13,916392° | +1,996767° | 0,904 / 4,236° | 0,702 / 15,355° |
+| EyeNet-GRU, ConvNeXt-Tiny, Tier 1 | 14,527375° | 13,916392° | +0,610984° | 3,045 / 4,236° | 2,924 / 15,355° |
+
+Обе Tier 2 модели не являются обученными на этих данных моделями: это авторские веса, проверенные переносом на SYNTHETIC_OWN через другой cropper. Их выход имеет широкий разброс, но заметная систематическая ошибка оставляет их хуже константного направления. У всех трёх Tier 1 запусков разброс yaw сильно меньше целевого; для YOLO26n и YOLO26s он равен 7,93% и 4,57% целевого стандартного отклонения соответственно. Значит, плохие показатели Tier 1 включают схлопывание выходов. Проверка повторным расчётом подтверждает метрики, но не делает старые обучающие цели корректными.
+
 ### Покрытие шагами и размер batch
 
 `TRAIN_STEPS_PER_EPOCH` задаёт число optimizer updates, а не полный проход каждого датасета. При 160 шагах YOLO26n источники получали 56 шагов EVE, 56 SYNTHETIC_OWN_VIDEO, 16 SYNTHETIC_OWN_STILL и по 8 шагов каждого фотоисточника. Для большинства исходников это только часть training окон. Запуск ConvNeXt на 80 шагов использовал 28 шагов EVE и 28 SYNTHETIC_OWN_VIDEO, по 8 для SYNTHETIC_OWN_STILL и по 4 на остальные фотоисточники.
@@ -219,6 +233,7 @@ Tier 2 значения получены inference авторских весов
 | `mvp/notebooks/video_gaze_peft_training.ipynb` | code cells 38, 46, 49, 51, 53 | Source loaders, supported model branches, 160-step setup, partial validation, full angular test and window deduplication. |
 | `mvp/experiments/video_training_runs/20261206_101748/tier1_yolo26s_80steps/error_diagnostics_why_large.csv` | все строки | Вычисленный из конфигурации, train/test CSV и inventory количественный аудит без изменения исходных метрик. |
 | `mvp/experiments/metric_audits/20261207_recheck_current_metrics/metric_recomputation_and_sheet_reconciliation.csv` | все строки | Повторный расчёт Mean/Median/P95/R² из всех 5 уникальных prediction CSV; сверка с локальными итогами и Google Sheets, SHA-256 исходных CSV. |
+| `mvp/experiments/metric_audits/20261207_recheck_current_metrics/model_output_collapse_diagnostics.csv` | все строки | Константный baseline и распределение выходов всех 5 моделей на одинаковых 59 581 уникальных метках. |
 | `mvp/experiments/video_training_runs/20261207_132416/tier1_yolo26n_clean_pitch_targets/source_angle_convention_audit.csv` | все строки | Проверка исправленного векторного соответствия пяти обучающих photo/still источников в исполняемом notebook. |
 | `mvp/experiments/video_training_runs/20261207_132416/tier1_yolo26n_clean_pitch_targets/training_config.json` | все строки | Конфигурация чистого YOLO26n запуска: corrected photo pitch signs, 160 optimizer steps, batch и split validation. |
 
