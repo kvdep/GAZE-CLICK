@@ -12,6 +12,7 @@ sys.path.insert(0, str(MVP))
 
 from gaze_pipeline.google_sheets_sync import (
     EXPECTED_PHOTO_PITCH_SIGNS,
+    EXPECTED_PHOTO_YAW_SIGNS,
     HEADERS,
     SYNTHETIC_VIDEO_SOURCE,
     col_letter,
@@ -32,6 +33,7 @@ def _create_verified_run(run_dir: Path, *, model="EyeNet-GRU", tier=1, backbone=
         "train_steps_per_epoch": 2,
         "epochs": 1,
         "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
+        "photo_yaw_signs": dict(EXPECTED_PHOTO_YAW_SIGNS),
     }
     (run_dir / "training_config.json").write_text(json.dumps(config), encoding="utf-8")
     (run_dir / "evaluation_scope.json").write_text(
@@ -109,9 +111,15 @@ def test_manifest_and_prepare_metrics_validate_and_reject_incomplete_runs(tmp_pa
     assert abs(values["mean"] - 5.715271475) < 1e-6
 
     bad_config = json.loads((run_dir / "training_config.json").read_text(encoding="utf-8"))
-    bad_config["photo_pitch_signs"]["COLUMBIAGAZE"] = 1.0
+    bad_config["photo_pitch_signs"]["COLUMBIAGAZE"] = -1.0
     (run_dir / "training_config.json").write_text(json.dumps(bad_config), encoding="utf-8")
     with pytest.raises(ValueError, match="photo_pitch_signs"):
+        prepare_metrics(run_dir)
+
+    bad_config["photo_pitch_signs"]["COLUMBIAGAZE"] = 1.0
+    bad_config["photo_yaw_signs"]["SYNTHETIC_OWN_STILL"] = 1.0
+    (run_dir / "training_config.json").write_text(json.dumps(bad_config), encoding="utf-8")
+    with pytest.raises(ValueError, match="photo_yaw_signs"):
         prepare_metrics(run_dir)
 
 

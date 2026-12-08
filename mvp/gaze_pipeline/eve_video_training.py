@@ -211,7 +211,7 @@ def gaze_loss(prediction, target, valid):
 
 class EVESequence(Dataset):
     """Paired webcam eye videos and EVE normalised head/gaze annotations."""
-    def __init__(self, folder, length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False):
+    def __init__(self, folder, length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False, crop_cache=None):
         self.folder=Path(folder)
         if length < 1 or stride < 1:
             raise ValueError('length and stride must be positive')
@@ -220,6 +220,7 @@ class EVESequence(Dataset):
         self.length=length
         self.include_faces=include_faces
         self.perspective_normalization=bool(perspective_normalization)
+        self.crop_cache=crop_cache
         if image_source not in ('eve_eyes','mediapipe_raw'):
             raise ValueError("image_source must be 'eve_eyes' or 'mediapipe_raw'")
         if image_source=='mediapipe_raw' and eye_extractor is None:
@@ -341,63 +342,120 @@ class EVESequence(Dataset):
 
     def __getitem__(self,index):
         images=[]; faces=[]; angles=[]; targets=[]; valid=[]; masks=[]; norm_rotations=[]
-        video_paths=([self._raw_video_path(i) for i in range(2)] if self.image_source=='mediapipe_raw'
-                     else [camera['video'] for camera in self.cameras])
-        caps=[cv2.VideoCapture(str(path)) for path in video_paths]
+        use_crop_cache=self.image_source=='mediapipe_raw' and self.crop_cache is not None
+        video_paths=(None if use_crop_cache else
+                     ([self._raw_video_path(i) for i in range(2)] if self.image_source=='mediapipe_raw'
+                      else [camera['video'] for camera in self.cameras]))
+        caps=[None,None] if use_crop_cache else [cv2.VideoCapture(str(path)) for path in video_paths]
         face_caps=[cv2.VideoCapture(str(c['face_video'])) for c in self.cameras] if self.include_faces and self.image_source=='eve_eyes' else []
         try:
-            if not all(c.isOpened() for c in caps+face_caps):
+            if not use_crop_cache and not all(c.isOpened() for c in caps+face_caps):
                 raise ValueError('cannot open the configured EVE raw, eye, or face video')
             for pair in self.windows[index]:
                 frame_images=[]; frame_faces=[]; frame_head=[]; frame_target=[]; frame_valid=[]; frame_masks=[]; frame_rotations=[]
-                for camera_index,(camera,cap,frame_id) in enumerate(zip(self.cameras,caps,pair)):
-                    cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
-                    ok,frame=cap.read()
-                    if not ok: raise ValueError(f'cannot read frame {frame_id}')
+                for camera_index,(camera,frame_id) in enumerate(zip(self.cameras,pair)):
                     camera_frame_valid=True
                     eye_r_norms=[np.eye(3,dtype=np.float32),np.eye(3,dtype=np.float32)]
                     if self.image_source=='mediapipe_raw':
-                        self.mediapipe_frame_attempts+=1
-                        try:
-                            view=self.eye_extractor(frame)
-                            if view['head_angles_rad'] is None:
-                                raise FaceFrameUnavailableError('MediaPipe did not return head pose')
-                            if self.perspective_normalization and view.get('head_rotation_cv') is None:
-                                raise FaceFrameUnavailableError('MediaPipe did not return rotation matrix for perspective normalization')
-                        except FaceFrameUnavailableError:
-                            self.mediapipe_frame_misses+=1
-                            camera_frame_valid=False
-                            crop_height,crop_width=self.eye_extractor.size
-                            empty_crop=np.zeros((crop_height,crop_width,3),dtype=np.uint8)
-                            empty_mask=np.zeros((crop_height,crop_width),dtype=np.uint8)
-                            empty_head=np.zeros(2,dtype=np.float32)
-                            frame_images.extend([empty_crop.copy(),empty_crop.copy()])
-                            frame_masks.extend([empty_mask.copy(),empty_mask.copy()])
-                            frame_head.extend([empty_head.copy(),empty_head.copy()])
-                            if self.include_faces:
-                                frame_faces.append(np.zeros((crop_height,crop_width,3),dtype=np.uint8))
-                        else:
-                            if self.perspective_normalization:
-                                rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
-                                persp=normalize_frame_perspective(
-                                    rgb,
-                                    view['landmarks_px'],
-                                    view['head_rotation_cv'],
-                                    camera_K=camera.get('K'),
-                                    output_size=tuple(self.eye_extractor.size),
-                                    include_face=self.include_faces,
-                                )
-                                frame_images.extend([persp['patches_rgb'][e] for e in range(2)])
-                                frame_head.extend([persp['head_angles_norm'][e] for e in range(2)])
-                                eye_r_norms=[persp['R_norm'][e].astype(np.float32) for e in range(2)]
+                        disk_key=f"eve|{self.folder.parent.name}/{self.folder.name}|{camera_index}|{int(frame_id)}|p{int(self.perspective_normalization)}"
+                        cached=self.crop_cache.get(disk_key) if use_crop_cache else None
+                        if cached is not None:
+                            camera_frame_valid=bool(cached['frame_valid'])
+                            if not camera_frame_valid:
+                                crop_height,crop_width=cached['patches'].shape[1],cached['patches'].shape[2]
+                                empty_crop=np.zeros((crop_height,crop_width,3),dtype=np.uint8)
+                                empty_mask=np.zeros((crop_height,crop_width),dtype=np.uint8)
+                                empty_head=np.zeros(2,dtype=np.float32)
+                                frame_images.extend([empty_crop.copy(),empty_crop.copy()])
+                                frame_masks.extend([empty_mask.copy(),empty_mask.copy()])
+                                frame_head.extend([empty_head.copy(),empty_head.copy()])
                                 if self.include_faces:
-                                    frame_faces.append(persp['face_rgb'])
+                                    frame_faces.append(np.zeros((crop_height,crop_width,3),dtype=np.uint8))
                             else:
-                                frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
-                                frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
-                                if self.include_faces: frame_faces.append(view['face_patch'])
-                            frame_masks.extend([view['masks'][e] for e in range(2)])
+                                frame_images.extend([cached['patches'][e] for e in range(2)])
+                                frame_head.extend([cached['head_angles'][e] for e in range(2)])
+                                eye_r_norms=[cached['r_norms'][e].astype(np.float32) for e in range(2)]
+                                if self.include_faces:
+                                    frame_faces.append(cached['face_patch'])
+                                frame_masks.extend([cached['masks'][e] for e in range(2)])
+                        else:
+                            cap=caps[camera_index]
+                            if cap is None:
+                                cap=cv2.VideoCapture(str(self._raw_video_path(camera_index)))
+                                if not cap.isOpened():
+                                    raise ValueError('cannot open the configured EVE raw, eye, or face video')
+                                caps[camera_index]=cap
+                            cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
+                            ok,frame=cap.read()
+                            if not ok: raise ValueError(f'cannot read frame {frame_id}')
+                            self.mediapipe_frame_attempts+=1
+                            try:
+                                view=self.eye_extractor(frame)
+                                if view['head_angles_rad'] is None:
+                                    raise FaceFrameUnavailableError('MediaPipe did not return head pose')
+                                if self.perspective_normalization and view.get('head_rotation_cv') is None:
+                                    raise FaceFrameUnavailableError('MediaPipe did not return rotation matrix for perspective normalization')
+                            except FaceFrameUnavailableError:
+                                self.mediapipe_frame_misses+=1
+                                camera_frame_valid=False
+                                crop_height,crop_width=self.eye_extractor.size
+                                empty_crop=np.zeros((crop_height,crop_width,3),dtype=np.uint8)
+                                empty_mask=np.zeros((crop_height,crop_width),dtype=np.uint8)
+                                empty_head=np.zeros(2,dtype=np.float32)
+                                frame_images.extend([empty_crop.copy(),empty_crop.copy()])
+                                frame_masks.extend([empty_mask.copy(),empty_mask.copy()])
+                                frame_head.extend([empty_head.copy(),empty_head.copy()])
+                                if self.include_faces:
+                                    frame_faces.append(np.zeros((crop_height,crop_width,3),dtype=np.uint8))
+                                if use_crop_cache:
+                                    self.crop_cache.put(disk_key,{
+                                        'patches':np.stack([empty_crop,empty_crop],axis=0),
+                                        'face_patch':np.zeros((crop_height,crop_width,3),dtype=np.uint8),
+                                        'masks':np.stack([empty_mask,empty_mask],axis=0),
+                                        'head_angles':np.zeros((2,2),dtype=np.float32),
+                                        'r_norms':np.stack([np.eye(3,dtype=np.float32),np.eye(3,dtype=np.float32)],axis=0),
+                                        'frame_valid':False,
+                                    })
+                            else:
+                                need_face=bool(self.include_faces or use_crop_cache)
+                                if self.perspective_normalization:
+                                    rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+                                    persp=normalize_frame_perspective(
+                                        rgb,
+                                        view['landmarks_px'],
+                                        view['head_rotation_cv'],
+                                        camera_K=camera.get('K'),
+                                        output_size=tuple(self.eye_extractor.size),
+                                        include_face=need_face,
+                                    )
+                                    patches_pair=[persp['patches_rgb'][e] for e in range(2)]
+                                    heads_pair=[persp['head_angles_norm'][e] for e in range(2)]
+                                    eye_r_norms=[persp['R_norm'][e].astype(np.float32) for e in range(2)]
+                                    face_rgb=persp['face_rgb'] if need_face else None
+                                else:
+                                    patches_pair=[view['patches'][e,:,:,:3] for e in range(2)]
+                                    heads_pair=[view['head_angles_rad'],view['head_angles_rad']]
+                                    face_rgb=view['face_patch'] if need_face else None
+                                masks_pair=[view['masks'][e] for e in range(2)]
+                                frame_images.extend(patches_pair)
+                                frame_head.extend(heads_pair)
+                                if self.include_faces:
+                                    frame_faces.append(face_rgb)
+                                frame_masks.extend(masks_pair)
+                                if use_crop_cache:
+                                    self.crop_cache.put(disk_key,{
+                                        'patches':np.stack(patches_pair,axis=0),
+                                        'face_patch':face_rgb,
+                                        'masks':np.stack(masks_pair,axis=0),
+                                        'head_angles':np.asarray(heads_pair,dtype=np.float32),
+                                        'r_norms':np.stack(eye_r_norms,axis=0),
+                                        'frame_valid':True,
+                                    })
                     else:
+                        cap=caps[camera_index]
+                        cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
+                        ok,frame=cap.read()
+                        if not ok: raise ValueError(f'cannot read frame {frame_id}')
                         frame=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
                         frame=cv2.resize(frame,(256,128),interpolation=cv2.INTER_LINEAR)
                     if self.include_faces and self.image_source=='eve_eyes':
@@ -427,7 +485,8 @@ class EVESequence(Dataset):
                         frame_rotations.append(eye_r_norms[eye_idx])
                 images.append(frame_images);faces.append(frame_faces);angles.append(frame_head);targets.append(frame_target);valid.append(frame_valid);masks.append(frame_masks);norm_rotations.append(frame_rotations)
         finally:
-            for cap in caps+face_caps: cap.release()
+            for cap in caps+face_caps:
+                if cap is not None: cap.release()
         images=np.asarray(images,dtype=np.uint8)
         if self.include_faces:
             images=np.concatenate((images,np.asarray(faces,dtype=np.uint8)),axis=1)
@@ -454,13 +513,13 @@ class EVESequence(Dataset):
         return result
 
 
-def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False):
+def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False, crop_cache=None):
     """Open a single recording or collect complete recordings under split subjects."""
     root=Path(root)
     arguments={'length':length,'stride':stride,'augmentation_configs':augmentation_configs,
                'max_augmentations':max_augmentations,'seed':seed,'include_faces':include_faces,'max_gap_periods':max_gap_periods,
                'image_source':image_source,'eye_extractor':eye_extractor,'eve_zip':eve_zip,'raw_cache_dir':raw_cache_dir,
-               'perspective_normalization':perspective_normalization}
+               'perspective_normalization':perspective_normalization,'crop_cache':crop_cache}
     if (root/'webcam_l.h5').is_file():
         if split=='train' and root.parent.name.startswith(('val','test')):
             raise ValueError('refusing to use a validation or test subject for training')

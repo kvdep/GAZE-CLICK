@@ -24,7 +24,12 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SYNTHETIC_VIDEO_SOURCE = "test:SYNTHETIC_OWN_VIDEO:unique_central_context"
 EXPECTED_PHOTO_PITCH_SIGNS = {
     "MPIIFACEGAZE": 1.0,
+    "COLUMBIAGAZE": 1.0,
+}
+EXPECTED_PHOTO_YAW_SIGNS = {
+    "MPIIFACEGAZE": 1.0,
     "COLUMBIAGAZE": -1.0,
+    "SYNTHETIC_OWN_STILL": -1.0,
 }
 HEADERS = {
     "model": "Название модели / Архитектура",
@@ -188,6 +193,8 @@ def prepare_metrics(
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("photo_pitch_signs") != EXPECTED_PHOTO_PITCH_SIGNS:
         raise ValueError("photo_pitch_signs in training_config.json do not match verified conventions")
+    if "photo_yaw_signs" in config and config.get("photo_yaw_signs") != EXPECTED_PHOTO_YAW_SIGNS:
+        raise ValueError("photo_yaw_signs in training_config.json do not match verified conventions")
 
     manifest_path = run_dir / "evaluation_complete.json"
     if not manifest_path.is_file():

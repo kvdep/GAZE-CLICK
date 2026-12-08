@@ -20,6 +20,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .augmentation_selection import load_preset
+from .crop_cache import SQLiteCropCache
 from .eve_video_training import (
     gaze_loss,
     load_pretrained_with_adapter,
@@ -389,6 +390,7 @@ def build_compiled_datasets(
     seed: int = 42,
     perspective_normalization: bool = True,
     eve_zip: Path | None = None,
+    crop_cache_dir: Path | None = Path("D:/Programs/AGENTIC/scratch/gaze_crop_cache"),
 ):
     """Construct all 5 active compiled datasets (EVE, SYNTHETIC_OWN video+still, MPIIFaceGaze, ColumbiaGaze)."""
     from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
@@ -399,6 +401,17 @@ def build_compiled_datasets(
     synth_video_root = synth_root / "test_render_calibrated" / "multicam"
     eve_archive = eve_zip if eve_zip is not None else resolve_eve_zip_path(data_root)
     eve_raw_cache = Path("D:/Programs/AGENTIC/scratch/eve_raw_training_cache")
+
+    if crop_cache_dir is not None:
+        cache_root = Path(crop_cache_dir)
+        cache_root.mkdir(parents=True, exist_ok=True)
+        photo_cache = SQLiteCropCache(cache_root / "photo_crops.sqlite")
+        synth_cache = SQLiteCropCache(cache_root / "synth_crops.sqlite")
+        eve_cache = SQLiteCropCache(cache_root / "eve_crops.sqlite")
+    else:
+        photo_cache = None
+        synth_cache = None
+        eve_cache = None
 
     mpii_cam_k = {
         mat_path.parents[1].name: np.asarray(scipy.io.loadmat(mat_path)["cameraMatrix"], dtype=np.float64)
@@ -421,6 +434,7 @@ def build_compiled_datasets(
             "pitch_column": "gaze_pitch_rad",
             "yaw_column": "gaze_yaw_rad",
             "pitch_sign": 1.0,
+            "yaw_sign": 1.0,
             "camera_K_resolver": resolve_mpii_k,
         },
         "COLUMBIAGAZE": {
@@ -431,7 +445,8 @@ def build_compiled_datasets(
             "subject_path_column": None,
             "pitch_column": "gaze_pitch_rad",
             "yaw_column": "gaze_yaw_rad",
-            "pitch_sign": -1.0,
+            "pitch_sign": 1.0,
+            "yaw_sign": -1.0,
             "camera_K_resolver": resolve_estimated_k,
         },
     }
@@ -454,6 +469,7 @@ def build_compiled_datasets(
                 pitch_column=spec["pitch_column"],
                 yaw_column=spec["yaw_column"],
                 pitch_sign=spec["pitch_sign"],
+                yaw_sign=spec["yaw_sign"],
                 extractor=extractor,
                 split=split,
                 seed=seed,
@@ -462,6 +478,7 @@ def build_compiled_datasets(
                 max_augmentations=augmentation_limit if split == "train" else 2,
                 perspective_normalization=perspective_normalization,
                 camera_K_resolver=spec["camera_K_resolver"],
+                crop_cache=photo_cache,
             )
 
     static_train_meta = pd.read_parquet(synth_root / "dataset_summary/train_split.parquet")
@@ -474,6 +491,8 @@ def build_compiled_datasets(
         subject_column="subject_id",
         pitch_column="gaze_pitch_rad",
         yaw_column="gaze_yaw_rad",
+        pitch_sign=1.0,
+        yaw_sign=-1.0,
         extractor=extractor,
         split="train",
         seed=seed,
@@ -482,6 +501,7 @@ def build_compiled_datasets(
         max_augmentations=augmentation_limit,
         perspective_normalization=perspective_normalization,
         camera_K=SYNTH_CAMERA_K,
+        crop_cache=photo_cache,
     )
 
     left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])
@@ -508,6 +528,7 @@ def build_compiled_datasets(
             include_faces=True,
             perspective_normalization=perspective_normalization,
             camera_K=SYNTH_CAMERA_K,
+            crop_cache=synth_cache,
         )
         for split, subjects in synth_splits.items()
     }
@@ -523,6 +544,7 @@ def build_compiled_datasets(
         "eve_zip": eve_archive,
         "raw_cache_dir": eve_raw_cache,
         "perspective_normalization": perspective_normalization,
+        "crop_cache": eve_cache,
     }
     eve_datasets = {
         "train": make_eve_dataset(
@@ -588,6 +610,29 @@ def _measure_forward_speed(model, sample, device, *, use_faces: bool, model_name
     }])
 
 
+def _iter_crop_caches(*dataset_dicts):
+    seen = {}
+    stack = [ds for d in dataset_dicts for ds in d.values()]
+    while stack:
+        ds = stack.pop()
+        cache = getattr(ds, "crop_cache", None)
+        if cache is not None:
+            seen[id(cache)] = cache
+        if hasattr(ds, "datasets"):
+            stack.extend(ds.datasets)
+    return list(seen.values())
+
+
+def _flush_crop_caches(caches) -> None:
+    for cache in caches:
+        cache.flush()
+
+
+def _close_crop_caches(caches) -> None:
+    for cache in caches:
+        cache.close()
+
+
 def main():
     mvp_root = Path(__file__).resolve().parents[1]
     project_root = mvp_root.parent
@@ -597,7 +642,12 @@ def main():
     os.environ.setdefault("XDG_CACHE_HOME", str(mvp_root / "models/cache"))
 
     from .deduplicate_video_predictions import deduplicate_prediction_csv
-    from .google_sheets_sync import EXPECTED_PHOTO_PITCH_SIGNS, publish_metrics, write_evaluation_manifest
+    from .google_sheets_sync import (
+        EXPECTED_PHOTO_PITCH_SIGNS,
+        EXPECTED_PHOTO_YAW_SIGNS,
+        publish_metrics,
+        write_evaluation_manifest,
+    )
     from .video_model_zoo import SUPPORTED_VIDEO_MODELS, build_video_gaze_model, model_requires_faces
     from .vision import Eyes
 
@@ -626,6 +676,7 @@ def main():
     parser.add_argument("--resume-run-dir", default=None)
     parser.add_argument("--resume-checkpoint", default=None)
     parser.add_argument("--eve-zip", default=None)
+    parser.add_argument("--crop-cache-dir", default="D:/Programs/AGENTIC/scratch/gaze_crop_cache")
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
     parser.add_argument("--no-augmentations", action="store_true")
     parser.add_argument("--no-perspective-normalization", action="store_true")
@@ -669,7 +720,12 @@ def main():
     extractor = Eyes(project_root / "DATA" / "SYNTHETIC_OWN" / "models" / "face_landmarker.task", size=(128, 128), context_scale=1.2)
 
     eve_zip_path = Path(args.eve_zip) if args.eve_zip else resolve_eve_zip_path(project_root / "DATA")
-    log_event(run_dir, "train_multisource", f"eve_zip={eve_zip_path} perspective_normalization={perspective_norm}")
+    crop_cache_dir = None if str(args.crop_cache_dir).strip().lower() in ("none", "") else Path(args.crop_cache_dir)
+    log_event(
+        run_dir,
+        "train_multisource",
+        f"eve_zip={eve_zip_path} perspective_normalization={perspective_norm} crop_cache_dir={crop_cache_dir}",
+    )
 
     train_datasets, validation_datasets, test_datasets, synth_video_root = build_compiled_datasets(
         project_root=project_root,
@@ -682,7 +738,9 @@ def main():
         seed=args.seed,
         perspective_normalization=perspective_norm,
         eve_zip=eve_zip_path,
+        crop_cache_dir=crop_cache_dir,
     )
+    crop_caches = _iter_crop_caches(train_datasets, validation_datasets, test_datasets)
 
     use_faces = model_requires_faces(args.model)
     model = build_video_gaze_model(
@@ -781,6 +839,7 @@ def main():
         "source_mix": DEFAULT_SOURCE_MIX,
         "source_updates_per_epoch": source_updates,
         "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
+        "photo_yaw_signs": dict(EXPECTED_PHOTO_YAW_SIGNS),
         "lora_rank": args.rank,
         "lora_alpha": args.alpha,
         "cross_view_placement": args.cross_view_placement,
@@ -858,6 +917,7 @@ def main():
                     raise RuntimeError("wall-clock checkpoint watchdog exited during training")
                 saved = checkpoint_manager.maybe_save(progress, metrics_path)
                 if saved is not None:
+                    _flush_crop_caches(crop_caches)
                     log_event(run_dir, "train_multisource", f"wallclock_checkpoint path={saved.name} progress={progress}")
 
             res = train_mixed_epoch(
@@ -877,6 +937,7 @@ def main():
                 checkpoint_callback=save_if_due,
             )
             global_step += res["optimizer_steps"]
+            _flush_crop_caches(crop_caches)
             ckpt = checkpoint_manager.save(
                 {"epoch": epoch + 1, "next_update_index": 0, "global_step": global_step},
                 metrics_path,
@@ -884,6 +945,7 @@ def main():
             )
             log_event(run_dir, "train_multisource", f"epoch_end epoch={epoch + 1} global_step={global_step} ckpt={ckpt.name}")
     finally:
+        _flush_crop_caches(crop_caches)
         watchdog_stop_file.write_text("stop\n", encoding="utf-8")
         try:
             watchdog_process.wait(timeout=20)
@@ -910,6 +972,7 @@ def main():
             "val_summary",
             f"source={name} mean={summary['mean_angular_error_deg']:.4f} median={summary['median_angular_error_deg']:.4f} r2={summary['r2_gaze_vector_mean']:.4f}",
         )
+    _flush_crop_caches(crop_caches)
     (run_dir / "validation_prediction_counts.json").write_text(json.dumps(validation_counts, indent=2), encoding="utf-8")
     pd.DataFrame(validation_summaries).to_csv(run_dir / "validation_summary.csv", index=False, encoding="utf-8-sig")
 
@@ -924,6 +987,7 @@ def main():
         )
         test_evaluated_indices[name] = evaluated_indices
         test_summaries.append(summarize_prediction_csv(path, source=f"test:{name}"))
+    _close_crop_caches(crop_caches)
     (run_dir / "test_prediction_counts.json").write_text(json.dumps(test_counts, indent=2), encoding="utf-8")
     (run_dir / "test_evaluated_window_indices.json").write_text(json.dumps(test_evaluated_indices, indent=2), encoding="utf-8")
     pd.DataFrame(test_summaries).to_csv(run_dir / "test_summary.csv", index=False, encoding="utf-8-sig")

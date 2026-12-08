@@ -70,10 +70,12 @@ def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors(
 
     assert '"COLUMBIAGAZE": {' in notebook_source
     assert '"RTGENE": {' in notebook_source
-    assert '"pitch_sign": -1.0' in notebook_source
     assert '"pitch_sign": 1.0' in notebook_source
+    assert '"yaw_sign": -1.0' in notebook_source
     assert 'pitch_sign=spec["pitch_sign"]' in notebook_source
+    assert 'yaw_sign=spec["yaw_sign"]' in notebook_source
     assert '"photo_pitch_signs"' in notebook_source
+    assert '"photo_yaw_signs"' in notebook_source
     assert "source_angle_convention_audit.csv" in notebook_source
     assert '"p95_reverse_vector_error_deg"].max() < 1e-3' in notebook_source
 

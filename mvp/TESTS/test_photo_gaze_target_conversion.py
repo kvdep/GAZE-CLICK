@@ -58,3 +58,21 @@ def test_common_pitchyaw_labels_map_to_reverse_physical_gaze_vector():
     model_vectors = pitchyaw_to_vector(torch.as_tensor(model_angles)).numpy()
 
     assert np.max(_angle_between_deg(model_vectors, -physical)) < 0.02
+
+
+def test_photo_yaw_sign_conversion_changes_yaw_only():
+    pitch = np.deg2rad(np.array([-10.0, 0.0, 10.0]))
+    yaw = np.deg2rad(np.array([-15.0, 5.0, 15.0]))
+
+    converted = photo_gaze_angles_to_model(pitch, yaw, pitch_sign=1.0, yaw_sign=-1.0)
+
+    np.testing.assert_allclose(converted[:, 0], pitch, atol=1e-7)
+    np.testing.assert_allclose(converted[:, 1], -yaw, atol=1e-7)
+
+
+@pytest.mark.parametrize("yaw_sign", [-1.0, 1.0])
+def test_photo_yaw_sign_must_be_explicitly_one_of_two_directions(yaw_sign):
+    result = photo_gaze_angles_to_model(0.1, -0.2, pitch_sign=1.0, yaw_sign=yaw_sign)
+    assert result.shape == (2,)
+    assert np.isfinite(result).all()
+
