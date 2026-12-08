@@ -158,12 +158,21 @@ def write_evaluation_manifest(
     if unique_df.duplicated(["recording", "frame_left", "frame_right", "stream"]).any():
         raise ValueError("Unique predictions CSV contains duplicate recording/frame/stream keys")
 
+    checkpoint_early_stopped = False
+    ckpt_payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt_progress = ckpt_payload.get("progress", {})
+    if ckpt_progress.get("early_stopped"):
+        checkpoint_early_stopped = True
+
     payload = {
         "version": 1,
         "dataset": "SYNTHETIC_OWN_VIDEO",
         "windows_expected": total_windows,
         "windows_processed": len(ids),
         "window_indices_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest(),
+        "early_stopped": checkpoint_early_stopped,
+        "completed_steps": int(ckpt_progress.get("global_step", 0)) if ckpt_progress else None,
+        "best_step": ckpt_progress.get("best_step"),
         "summary_sha256": file_sha256(summary_path),
         "predictions_sha256": file_sha256(predictions_path),
         "counts_sha256": file_sha256(counts_path),
@@ -221,13 +230,21 @@ def prepare_metrics(
             raise ValueError(f"SHA-256 mismatch for {filename}")
 
     checkpoint = torch.load(run_dir / "latest_resume.pt", map_location="cpu", weights_only=False)
-    expected_steps = int(config["train_steps_per_epoch"]) * int(config["epochs"])
+    max_expected_steps = int(config["train_steps_per_epoch"]) * int(config["epochs"])
     progress = checkpoint.get("progress", {})
-    if (
-        int(progress.get("global_step", -1)) != expected_steps
-        or int(progress.get("epoch", -1)) != int(config["epochs"])
-    ):
-        raise ValueError("Checkpoint training progress does not match completed epochs and steps")
+    if progress.get("early_stopped"):
+        completed_steps = int(progress.get("global_step", -1))
+        min_steps = int(config.get("early_stopping_min_steps", 0))
+        if not (0 < completed_steps <= max_expected_steps) or completed_steps < min_steps:
+            raise ValueError("Early-stopped checkpoint global_step is invalid or below early_stopping_min_steps")
+        expected_steps = completed_steps
+    else:
+        expected_steps = max_expected_steps
+        if (
+            int(progress.get("global_step", -1)) != expected_steps
+            or int(progress.get("epoch", -1)) != int(config["epochs"])
+        ):
+            raise ValueError("Checkpoint training progress does not match completed epochs and steps")
     if checkpoint.get("metadata") != config:
         raise ValueError("Checkpoint metadata differs from training_config.json")
 

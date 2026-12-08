@@ -136,3 +136,44 @@ def test_find_model_row_and_col_letter():
     assert cols["mean"] == 2
     missing_row, _ = find_model_row(rows, "ST-Gaze (Tier 1, resnet18 + adapter)")
     assert missing_row is None
+
+
+def test_prepare_metrics_accepts_early_stopped_and_enforces_min_steps(tmp_path):
+    run_dir = tmp_path / "run_es"
+    _create_verified_run(run_dir, model="ST-Gaze", tier=2)
+    config = json.loads((run_dir / "training_config.json").read_text(encoding="utf-8"))
+    config["train_steps_per_epoch"] = 10
+    config["epochs"] = 1
+    config["early_stopping_min_steps"] = 2
+    (run_dir / "training_config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    torch.save(
+        {
+            "format_version": 1,
+            "metadata": config,
+            "progress": {"epoch": 0, "global_step": 2, "early_stopped": True, "best_step": 1},
+        },
+        run_dir / "latest_resume.pt",
+    )
+    manifest_path = write_evaluation_manifest(run_dir, [0, 1, 2], 3)
+    values, manifest, spec = prepare_metrics(run_dir)
+    assert manifest["early_stopped"] is True
+    assert manifest["completed_steps"] == 2
+    assert spec["model_name"] == "ST-Gaze (без SCPT)"
+    assert abs(values["mean"] - 5.715271475) < 1e-6
+
+    # Reject if global_step is below early_stopping_min_steps
+    config["early_stopping_min_steps"] = 5
+    (run_dir / "training_config.json").write_text(json.dumps(config), encoding="utf-8")
+    torch.save(
+        {
+            "format_version": 1,
+            "metadata": config,
+            "progress": {"epoch": 0, "global_step": 2, "early_stopped": True, "best_step": 1},
+        },
+        run_dir / "latest_resume.pt",
+    )
+    manifest_path.unlink()
+    write_evaluation_manifest(run_dir, [0, 1, 2], 3)
+    with pytest.raises(ValueError, match="early_stopping_min_steps"):
+        prepare_metrics(run_dir)

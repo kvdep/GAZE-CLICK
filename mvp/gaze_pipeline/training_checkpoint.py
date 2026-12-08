@@ -81,6 +81,127 @@ class StatefulRandomSampler(Sampler[int]):
         self.generator.set_state(state["generator_state"])
 
 
+class SubjectBalancedStatefulSampler(Sampler[int]):
+    """Stateful round-robin sampler guaranteeing uniform subject representation."""
+
+    def __init__(self, data_source, subject_ids, seed: int = 0, shuffle: bool = True,
+                 samples_per_epoch: int | None = None):
+        if len(subject_ids) != len(data_source):
+            raise ValueError(
+                f"subject_ids length ({len(subject_ids)}) must match dataset length ({len(data_source)})"
+            )
+        if not len(data_source):
+            raise ValueError("dataset must be non-empty")
+        self.data_source = data_source
+        self.seed = int(seed)
+        self.shuffle = bool(shuffle)
+        self.total_samples = len(data_source) if samples_per_epoch is None else int(samples_per_epoch)
+        if self.total_samples < 1:
+            raise ValueError("samples_per_epoch must be positive")
+        buckets: dict[str, list[int]] = {}
+        for idx, sid in enumerate(subject_ids):
+            buckets.setdefault(str(sid), []).append(idx)
+        self.subject_keys = sorted(buckets)
+        self.subject_buckets = {k: list(buckets[k]) for k in self.subject_keys}
+        self.epoch = 0
+        self.generator = torch.Generator().manual_seed(self.seed)
+        self.permutation: torch.Tensor | None = None
+        self.position = 0
+
+    def __len__(self):
+        return self.total_samples
+
+    def set_epoch(self, epoch: int):
+        self.epoch = int(epoch)
+        self.generator.manual_seed(self.seed + self.epoch)
+        self.permutation = None
+        self.position = 0
+
+    def _build_balanced_order(self) -> torch.Tensor:
+        queues: dict[str, list[int]] = {}
+        cursors: dict[str, int] = {}
+        for key in self.subject_keys:
+            items = list(self.subject_buckets[key])
+            if self.shuffle and len(items) > 1:
+                perm = torch.randperm(len(items), generator=self.generator).tolist()
+                items = [items[i] for i in perm]
+            queues[key] = items
+            cursors[key] = 0
+
+        order: list[int] = []
+        n_subj = len(self.subject_keys)
+        while len(order) < self.total_samples:
+            if self.shuffle and n_subj > 1:
+                round_perm = torch.randperm(n_subj, generator=self.generator).tolist()
+                round_keys = [self.subject_keys[i] for i in round_perm]
+            else:
+                round_keys = list(self.subject_keys)
+            for key in round_keys:
+                if cursors[key] >= len(queues[key]):
+                    items = list(self.subject_buckets[key])
+                    if self.shuffle and len(items) > 1:
+                        perm = torch.randperm(len(items), generator=self.generator).tolist()
+                        items = [items[i] for i in perm]
+                    queues[key] = items
+                    cursors[key] = 0
+                order.append(queues[key][cursors[key]])
+                cursors[key] += 1
+                if len(order) >= self.total_samples:
+                    break
+        return torch.tensor(order, dtype=torch.int64)
+
+    def __iter__(self):
+        if self.permutation is None:
+            self.permutation = self._build_balanced_order()
+            self.position = 0
+        while self.position < len(self.permutation):
+            index = int(self.permutation[self.position])
+            self.position += 1
+            yield index
+        self.permutation = None
+        self.position = 0
+
+    def state_dict(self):
+        return {
+            "sampler_type": "subject_balanced",
+            "seed": self.seed,
+            "shuffle": self.shuffle,
+            "epoch": self.epoch,
+            "dataset_size": len(self.data_source),
+            "subject_count": len(self.subject_keys),
+            "total_samples": self.total_samples,
+            "permutation": None if self.permutation is None else self.permutation.clone(),
+            "position": self.position,
+            "generator_state": self.generator.get_state(),
+        }
+
+    def load_state_dict(self, state):
+        expected = (self.seed, self.shuffle, len(self.data_source), len(self.subject_keys), self.total_samples)
+        actual = (
+            int(state["seed"]),
+            bool(state["shuffle"]),
+            int(state["dataset_size"]),
+            int(state.get("subject_count", len(self.subject_keys))),
+            int(state.get("total_samples", self.total_samples)),
+        )
+        if actual != expected:
+            raise ValueError(f"subject-balanced sampler configuration changed: expected {expected}, got {actual}")
+        permutation = state["permutation"]
+        if permutation is not None:
+            permutation = torch.as_tensor(permutation, dtype=torch.int64).cpu()
+            if permutation.numel() != self.total_samples:
+                raise ValueError("saved sampler permutation has the wrong length")
+            position = int(state["position"])
+            if not 0 <= position <= self.total_samples:
+                raise ValueError("saved sampler position is out of range")
+            if torch.any((permutation < 0) | (permutation >= len(self.data_source))):
+                raise ValueError("saved sampler permutation has out-of-range dataset index")
+        self.epoch = int(state["epoch"])
+        self.permutation = permutation
+        self.position = int(state["position"])
+        self.generator.set_state(state["generator_state"])
+
+
 def loader_state_dict(loaders):
     states = {}
     for name, loader in loaders.items():

@@ -676,3 +676,20 @@ class PhotoGazeDataset(Dataset):
         if self.perspective_normalization:
             result['norm_rotations'] = torch.from_numpy(norm_rotations)
         return result
+
+
+def extract_dataset_subject_ids(dataset) -> list[str]:
+    """Return one subject identifier string per dataset sample for balanced sampling."""
+    if hasattr(dataset, 'datasets'):
+        subjects: list[str] = []
+        for child in dataset.datasets:
+            subjects.extend(extract_dataset_subject_ids(child))
+        return subjects
+    if hasattr(dataset, 'folder') and hasattr(dataset, 'windows'):
+        return [str(dataset.folder.parent.name)] * len(dataset)
+    if hasattr(dataset, 'windows') and hasattr(dataset, 'rows') and 'subject' in dataset.rows.columns:
+        return [str(dataset.rows.loc[win[0], 'subject']) for win in dataset.windows]
+    if hasattr(dataset, 'subject_column') and hasattr(dataset, 'rows'):
+        return dataset.rows[dataset.subject_column].astype(str).tolist()
+    raise TypeError(f'Cannot extract subject IDs from dataset of type {type(dataset).__name__}')
+

@@ -31,10 +31,12 @@ from .multisource_video_data import (
     PhotoGazeDataset,
     SyntheticOwnVideoDataset,
     deterministic_subject_splits,
+    extract_dataset_subject_ids,
 )
 from .perspective_normalization import estimate_camera_K
 from .training_checkpoint import (
     StatefulRandomSampler,
+    SubjectBalancedStatefulSampler,
     TrainingCheckpointManager,
     initialize_metrics_csv,
 )
@@ -176,6 +178,7 @@ def train_mixed_epoch(
     start_update_index=0,
     global_step_start=0,
     checkpoint_callback=None,
+    step_callback=None,
 ):
     """Train one optimizer epoch from separate source loaders with exact source quotas."""
     if not loaders or set(loaders) != set(source_mix):
@@ -301,7 +304,44 @@ def train_mixed_epoch(
                     "last_loss": weighted_loss,
                     "metrics_offset": f.tell(),
                 })
+            if step_callback is not None and step_callback(global_step):
+                return {"optimizer_steps": count, "source_updates": source_updates, "stopped_early": True}
     return {"optimizer_steps": count, "source_updates": source_updates}
+
+
+@torch.no_grad()
+def evaluate_validation_macro_deg(model, validation_loaders, device, max_batches=20, use_faces=False):
+    """Fast GPU angular error evaluation across all validation sources for Early Stopping."""
+    was_training = model.training
+    model.eval()
+    per_source = {}
+    try:
+        for name, loader in validation_loaders.items():
+            total_err = 0.0
+            total_valid = 0
+            for batch_idx, batch in enumerate(loader):
+                if max_batches is not None and batch_idx >= max_batches:
+                    break
+                images = batch["images"].to(device)
+                head = batch["head_angles"].to(device)
+                targets = batch["targets"].to(device)
+                faces = batch["faces"].to(device) if use_faces else None
+                prediction = model(images, head, faces) if use_faces else model(images, head)
+                valid = batch["valid"].to(device) & torch.isfinite(targets).all(dim=-1)
+                if not valid.any():
+                    continue
+                pv = pitchyaw_to_vector(prediction[valid])
+                tv = pitchyaw_to_vector(targets[valid])
+                errors = torch.acos((pv * tv).sum(dim=-1).clamp(-1.0, 1.0)) * (180.0 / math.pi)
+                total_err += float(errors.sum().item())
+                total_valid += int(errors.numel())
+            if total_valid == 0:
+                raise ValueError(f"Validation source {name} produced zero valid predictions")
+            per_source[name] = total_err / total_valid
+    finally:
+        model.train(was_training)
+    macro_mean = sum(per_source.values()) / len(per_source)
+    return float(macro_mean), per_source
 
 
 @torch.no_grad()
@@ -660,21 +700,27 @@ def main():
     parser.add_argument("--cross-view-adapter-dim", type=int, default=64)
     parser.add_argument("--cross-view-fusion-type", choices=("mlp", "attention"), default="mlp")
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=80)
+    parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--length", type=int, default=32)
     parser.add_argument("--stride", type=int, default=16)
     parser.add_argument("--synth-frame-step", type=int, default=2)
     parser.add_argument("--micro-batch-size", type=int, default=8)
-    parser.add_argument("--grad-accumulation", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--grad-accumulation", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--alpha", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--checkpoint-interval-seconds", type=float, default=900.0)
     parser.add_argument("--validation-max-batches", type=int, default=50)
+    parser.add_argument("--eval-every-steps", type=int, default=80)
+    parser.add_argument("--early-stopping-patience", type=int, default=5)
+    parser.add_argument("--early-stopping-min-delta", type=float, default=0.05)
+    parser.add_argument("--early-stopping-min-steps", type=int, default=240)
+    parser.add_argument("--early-stopping-val-batches", type=int, default=20)
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--resume-run-dir", default=None)
     parser.add_argument("--resume-checkpoint", default=None)
+    parser.add_argument("--init-from-checkpoint", default=None)
     parser.add_argument("--eve-zip", default=None)
     parser.add_argument("--crop-cache-dir", default="D:/Programs/AGENTIC/scratch/gaze_crop_cache")
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
@@ -688,8 +734,11 @@ def main():
         args.epochs = 1
         args.steps = 6
         args.validation_max_batches = 4
+        args.early_stopping_patience = 0
     if args.epochs < 1 or args.steps < 1:
         raise ValueError("epochs and steps must be positive")
+    if args.early_stopping_patience < 0 or args.eval_every_steps < 1:
+        raise ValueError("early_stopping_patience must be >= 0 and eval_every_steps must be >= 1")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -710,7 +759,8 @@ def main():
         run_dir,
         "train_multisource",
         f"startup model={args.model} tier={args.tier} backbone={args.backbone} cv={args.cross_view_placement} "
-        f"dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} epochs={args.epochs} steps={args.steps}",
+        f"dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} epochs={args.epochs} steps={args.steps} "
+        f"es_patience={args.early_stopping_patience} eval_every={args.eval_every_steps}",
     )
 
     perspective_norm = not args.no_perspective_normalization
@@ -778,10 +828,11 @@ def main():
     train_loaders = {}
     for idx, (name, ds) in enumerate(train_datasets.items()):
         gen = torch.Generator().manual_seed(args.seed + idx)
+        subject_ids = extract_dataset_subject_ids(ds)
         train_loaders[name] = DataLoader(
             ds,
             batch_size=args.micro_batch_size,
-            sampler=StatefulRandomSampler(ds, seed=args.seed + idx, shuffle=True),
+            sampler=SubjectBalancedStatefulSampler(ds, subject_ids, seed=args.seed + idx, shuffle=True),
             drop_last=True,
             num_workers=0,
             pin_memory=(device.type == "cuda"),
@@ -812,6 +863,24 @@ def main():
 
     _, source_updates = build_source_schedule(DEFAULT_SOURCE_MIX, args.steps, args.seed)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
+
+    init_from_path = Path(args.init_from_checkpoint).resolve() if args.init_from_checkpoint else None
+    init_from_step = None
+    if init_from_path is not None:
+        if not init_from_path.is_file():
+            raise FileNotFoundError(f"--init-from-checkpoint missing: {init_from_path}")
+        init_payload = torch.load(init_from_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(init_payload["model"], strict=True)
+        if "optimizer" in init_payload:
+            try:
+                optimizer.load_state_dict(init_payload["optimizer"])
+                for group in optimizer.param_groups:
+                    group["lr"] = args.lr
+            except Exception as exc:
+                log_event(run_dir, "train_multisource", f"init_optimizer_skipped reason={exc}")
+        init_from_step = int(init_payload.get("progress", {}).get("global_step", 0))
+        log_event(run_dir, "train_multisource", f"initialized_from={init_from_path} prior_step={init_from_step}")
+
     weights_sha256 = None
     if args.weights and Path(args.weights).is_file():
         digest = hashlib.sha256()
@@ -825,6 +894,8 @@ def main():
         "tier": args.tier,
         "weights": str(args.weights) if args.weights else None,
         "weights_sha256": weights_sha256,
+        "initialized_from_checkpoint": str(init_from_path) if init_from_path else None,
+        "initialized_from_step": init_from_step,
         "backbone": getattr(model, "_backbone_metadata", {}),
         "selected_backbone": args.backbone,
         "window_length": args.length,
@@ -838,6 +909,7 @@ def main():
         "learning_rate": args.lr,
         "source_mix": DEFAULT_SOURCE_MIX,
         "source_updates_per_epoch": source_updates,
+        "sampler_policy": "subject_balanced_round_robin",
         "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
         "photo_yaw_signs": dict(EXPECTED_PHOTO_YAW_SIGNS),
         "lora_rank": args.rank,
@@ -845,6 +917,11 @@ def main():
         "cross_view_placement": args.cross_view_placement,
         "cross_view_adapter_dim": args.cross_view_adapter_dim,
         "cross_view_fusion_type": args.cross_view_fusion_type,
+        "early_stopping_patience": args.early_stopping_patience,
+        "early_stopping_min_delta": args.early_stopping_min_delta,
+        "early_stopping_min_steps": args.early_stopping_min_steps,
+        "eval_every_steps": args.eval_every_steps,
+        "early_stopping_val_batches": args.early_stopping_val_batches,
         "augmentation_preset": None if args.no_augmentations else str(args.augmentation_preset),
         "augmentation_limit": augmentation_limit,
         "seed": args.seed,
@@ -862,7 +939,20 @@ def main():
             "augmentation_seeds", "augmentation_names", "recordings",
         ],
     )
-    mutable_keys = {"micro_batch_size", "gradient_accumulation", "effective_batch_size"}
+    es_history_path = initialize_metrics_csv(
+        run_dir / "early_stopping_history.csv",
+        [
+            "global_step", "macro_val_mean_deg", "val_eve_deg", "val_synth_vid_deg",
+            "val_mpii_deg", "val_columbia_deg", "improved", "no_improve_checks",
+        ],
+    )
+    best_model_path = run_dir / "best_model.pt"
+
+    mutable_keys = {
+        "micro_batch_size", "gradient_accumulation", "effective_batch_size",
+        "train_steps_per_epoch", "epochs", "early_stopping_patience",
+        "early_stopping_min_delta", "early_stopping_min_steps", "eval_every_steps",
+    }
     checkpoint_manager = TrainingCheckpointManager(
         run_dir=run_dir,
         model=model,
@@ -887,6 +977,69 @@ def main():
         global_step = 0
         checkpoint_manager.save({"epoch": 0, "next_update_index": 0, "global_step": 0}, metrics_path, reason="initial")
 
+    best_val_deg = float("inf")
+    best_step = global_step
+    no_improve_checks = 0
+    if es_history_path.is_file():
+        with es_history_path.open(encoding="utf-8-sig", newline="") as handle:
+            es_rows = [r for r in csv.DictReader(handle) if int(r["global_step"]) <= global_step]
+        for row in es_rows:
+            val_deg = float(row["macro_val_mean_deg"])
+            if val_deg < best_val_deg:
+                best_val_deg = val_deg
+                best_step = int(row["global_step"])
+        if es_rows:
+            no_improve_checks = int(es_rows[-1]["no_improve_checks"])
+
+    def _record_val_check(step_num: int) -> bool:
+        nonlocal best_val_deg, best_step, no_improve_checks
+        macro_deg, per_src = evaluate_validation_macro_deg(
+            model, validation_loaders, device, max_batches=args.early_stopping_val_batches, use_faces=use_faces
+        )
+        improved = macro_deg < (best_val_deg - args.early_stopping_min_delta)
+        if improved:
+            best_val_deg = macro_deg
+            best_step = step_num
+            no_improve_checks = 0
+            checkpoint_manager._atomic_torch_save(
+                {
+                    "model": model.state_dict(),
+                    "global_step": step_num,
+                    "macro_val_mean_deg": best_val_deg,
+                    "per_source": per_src,
+                },
+                best_model_path,
+            )
+        else:
+            no_improve_checks += 1
+        with es_history_path.open("a", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerow([
+                step_num, f"{macro_deg:.6f}",
+                f"{per_src.get('EVE', float('nan')):.6f}",
+                f"{per_src.get('SYNTHETIC_OWN_VIDEO', float('nan')):.6f}",
+                f"{per_src.get('MPIIFACEGAZE', float('nan')):.6f}",
+                f"{per_src.get('COLUMBIAGAZE', float('nan')):.6f}",
+                int(improved), no_improve_checks,
+            ])
+            handle.flush()
+            os.fsync(handle.fileno())
+        log_event(
+            run_dir,
+            "early_stopping_eval",
+            f"step={step_num} macro={macro_deg:.4f} best={best_val_deg:.4f}@{best_step} "
+            f"improved={improved} patience={no_improve_checks}/{args.early_stopping_patience} "
+            f"eve={per_src.get('EVE', 0):.2f} synth={per_src.get('SYNTHETIC_OWN_VIDEO', 0):.2f} "
+            f"mpii={per_src.get('MPIIFACEGAZE', 0):.2f} columbia={per_src.get('COLUMBIAGAZE', 0):.2f}",
+        )
+        return bool(
+            args.early_stopping_patience > 0
+            and step_num >= args.early_stopping_min_steps
+            and no_improve_checks >= args.early_stopping_patience
+        )
+
+    if args.early_stopping_patience > 0 and global_step == 0 and not best_model_path.is_file():
+        _record_val_check(0)
+
     watchdog_stop_file = run_dir / ".checkpoint_watchdog.stop"
     watchdog_stop_file.unlink(missing_ok=True)
     watchdog_log_dir = Path("D:/Programs/AGENTIC/logs")
@@ -907,6 +1060,8 @@ def main():
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
+    stopped_early = False
+    completed_epochs = start_epoch
     try:
         for epoch in range(start_epoch, args.epochs):
             for ds in train_datasets.values():
@@ -919,6 +1074,13 @@ def main():
                 if saved is not None:
                     _flush_crop_caches(crop_caches)
                     log_event(run_dir, "train_multisource", f"wallclock_checkpoint path={saved.name} progress={progress}")
+
+            def check_early_stop(step_num: int) -> bool:
+                if args.early_stopping_patience <= 0 or step_num <= 0:
+                    return False
+                if step_num % args.eval_every_steps != 0:
+                    return False
+                return _record_val_check(step_num)
 
             res = train_mixed_epoch(
                 model=model,
@@ -935,15 +1097,45 @@ def main():
                 start_update_index=first_update if epoch == start_epoch else 0,
                 global_step_start=global_step,
                 checkpoint_callback=save_if_due,
+                step_callback=check_early_stop,
             )
             global_step += res["optimizer_steps"]
             _flush_crop_caches(crop_caches)
+            if res.get("stopped_early"):
+                stopped_early = True
+                completed_epochs = epoch
+                log_event(run_dir, "early_stopping_triggered", f"stopped_at_step={global_step} best_step={best_step} best_val_deg={best_val_deg:.4f}")
+                break
+            completed_epochs = epoch + 1
             ckpt = checkpoint_manager.save(
                 {"epoch": epoch + 1, "next_update_index": 0, "global_step": global_step},
                 metrics_path,
                 reason="epoch_end",
             )
             log_event(run_dir, "train_multisource", f"epoch_end epoch={epoch + 1} global_step={global_step} ckpt={ckpt.name}")
+
+        if args.early_stopping_patience > 0 and best_model_path.is_file():
+            if not stopped_early and global_step > 0 and (global_step % args.eval_every_steps != 0):
+                _record_val_check(global_step)
+            best_payload = torch.load(best_model_path, map_location="cpu", weights_only=False)
+            model.load_state_dict(best_payload["model"], strict=True)
+            log_event(
+                run_dir,
+                "early_stopping_restored",
+                f"restored best_step={best_step} best_val_macro_deg={best_val_deg:.4f} final_step={global_step}",
+            )
+            checkpoint_manager.save(
+                {
+                    "epoch": completed_epochs,
+                    "next_update_index": 0,
+                    "global_step": global_step,
+                    "early_stopped": stopped_early,
+                    "best_step": best_step,
+                    "best_val_macro_deg": best_val_deg,
+                },
+                metrics_path,
+                reason="early_stopping_best" if stopped_early else "final_best_restored",
+            )
     finally:
         _flush_crop_caches(crop_caches)
         watchdog_stop_file.write_text("stop\n", encoding="utf-8")
