@@ -678,4 +678,151 @@ for pg in optimizer.param_groups:
 * **Причина:** Матрица линейной регрессии связывает углы взгляда с абсолютными экранными пикселями без нормализации на текущие значения `GetSystemMetrics`.
 * **Решение:** Нормализация целевых координат $Y$ при обучении в диапазон $[0.0, 1.0]$ относительно `screen_w` и `screen_h` с последующим умножением на текущие экранные габариты.
 
+---
+
+### Проблема 79: Исключение KeyError при доступе к эталонным меткам взгляда face_g_tobii в тестовом сплите датасета EVE
+* **Симптом:** При пакетной загрузке HDF5 файлов датасета EVE вызов `h5['face_g_tobii']` падает с ошибкой `KeyError: "Unable to synchronously open object (object 'face_g_tobii' doesn't exist)"`.
+* **Причина:** В бенчмарке EVE (ETH Zurich, ECCV 2020) эталонные метки взгляда Tobii (`face_g_tobii`, `face_PoG_tobii`, `left_g_tobii`, `right_g_tobii`, диаметры зрачков) присутствуют исключительно в обучающей (`train01` -- `train39`) и валидационной (`val01` -- `val05`) выборках. В тестовом сплите (`test01` -- `test10`, 10 участников) метки взгляда намеренно исключены авторами для слепого тестирования на сервере оценки. Присутствуют только ориентация головы (`face_h`, `face_o`), ориентиры лица и параметры камер.
+* **Решение:** Выполнять валидацию структуры через `'face_g_tobii' in h5` перед считыванием тензоров. Разделять анализ углов взгляда (выполняется на 44 участниках train + val) и анализ позы головы/геометрии сенсоров (доступен для всех 54 участников).
+
+---
+
+### Проблема 80: Ошибка разрешения относительных путей к ресурсам при программном исполнении Jupyter Notebook через ExecutePreprocessor / nbconvert
+* **Симптом:** При выполнении ноутбука из командной строки через `ExecutePreprocessor` код ячеек с `os.path.dirname(os.path.abspath('__file__'))` указывает на каталог запуска процесса, приводя к `FileNotFoundError` или обнаружению 0 файлов в подкаталогах `samples/` и `processed/`.
+* **Причина:** В среде исполнения ядра IPython переменная `__file__` не является путем к исполняемому файлу, а содержит литеральную строку `'__file__'`.
+* **Решение:** Использовать список путей-кандидатов с селектором первого существующего:
+```python
+candidate_paths = [
+    'samples',
+    os.path.join(os.path.dirname(os.path.abspath('__file__')), 'samples'),
+    'DATA/eve/samples',
+    r'D:\ПРОФ\ВУЗ\ВКР\DATA\eve\samples'
+]
+sample_dir = next((p for p in candidate_paths if os.path.exists(p) and os.listdir(p)), 'samples')
+```
+
+---
+
+### Проблема 81: Исключение UnicodeEncodeError (cp1251) при потоковом выводе кириллицы и математических символов в консоль Windows PowerShell
+* **Симптом:** При исполнении однострочных скриптов `python -c "..."` или пакетных обработчиков в консоли PowerShell процесс прерывается с ошибкой `UnicodeEncodeError: 'charmap' codec can't encode characters in position ...: character maps to <undefined>`.
+* **Причина:** В ОС Windows стандартный поток вывода Python по умолчанию инициализируется кодировкой `cp1251` (ANSI), не поддерживающей специальные символы разметки (включая стрелки, символы псевдографики Polars/Rich и специальные глифы).
+* **Решение:** В обязательном порядке выполнять переконфигурацию стандартных потоков на UTF-8 в начале каждого исполняемого скрипта:
+```python
+import sys
+sys.stdout.reconfigure(encoding='utf-8')
+sys.stderr.reconfigure(encoding='utf-8')
+```
+Либо задавать переменную среды `PYTHONIOENCODING=utf-8` перед вызовом интерпретатора.
+
+---
+
+### Проблема 82: Предупреждение RuntimeWarning (Proactor event loop / Tornado ZMQ) при программном исполнении Jupyter Notebook на Python 3.12 в Windows
+* **Симптом:** При запуске `ExecutePreprocessor(kernel_name='python3').preprocess(...)` консоль выдает `RuntimeWarning: Proactor event loop does not implement add_reader family of methods required for zmq. Registering an additional selector thread for add_reader support via tornado`.
+* **Причина:** Начиная с Python 3.8 в Windows циклом событий по умолчанию является `ProactorEventLoop`, который не поддерживает интерфейс `add_reader` библиотеки ZeroMQ (`pyzmq`), используемой IPython Kernel.
+* **Решение:** Для подавления накладных расходов на селекторный поток и исключения предупреждений задавать политику событий до инициализации ядра:
+```python
+import asyncio
+if sys.platform == 'win32':
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+```
+
+---
+
+### Проблема 83: Рассинхронизация номера дубля (take_id) при сопоставлении калибровочных ключей и метаданных рендера SYNTHETIC_OWN
+* **Симптом:** При проверке проекции 3D ключевых точек на плоскость камер с использованием матриц из `calibrated_keys_{subject}.json` возникает систематическая ошибка проецирования величиной $55 - 60\text{ px}$, несмотря на формальную корректность параметров матриц.
+* **Причина:** В скрипте `run_master_multicam_render.py` вызов `build_multicam_dataset_subject.py` передавал параметры `[subject, "1000"]`, где второй аргумент считывался как `take_id = 1000` (а не количество кадров). В последующих итерациях генератора файл `calibrated_keys_{subject}.json` перезаписывался ключами дубля 31, в то время как сводный файл `master_multicam_dataset.parquet` был сформирован на основе данных дубля 1 (`take_id = 1`).
+* **Решение:** При проведении триангуляции и сопоставлении пространственных координат связывать датасеты строго попарно: считывать `calibrated_metadata_{subject}.parquet` (соответствующий дублю 31) совместно с `calibrated_keys_{subject}.json` того же дубля. Это гарантирует точное геометрическое совпадение с максимальной ошибкой проекции менее $0.018\text{ px}$ на всех $9\,000$ тестовых точках.
+
+---
+
+### Проблема 84: Исключение AttributeError при обращении к mediapipe.solutions в MediaPipe версии 1.2+
+* **Симптом:** При попытке инициализации `mp.solutions.face_mesh` или `mp.solutions.drawing_utils` возникает ошибка `AttributeError: module 'mediapipe' has no attribute 'solutions'`.
+* **Причина:** Начиная с версии MediaPipe 1.2.0 модуль устаревшего API `solutions` исключен из пакета в пользу унифицированного API `tasks` (`mediapipe.tasks.python.vision`).
+* **Решение:** Использовать актуальный API `tasks`:
+```python
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+options = vision.FaceLandmarkerOptions(
+    base_options=python.BaseOptions(model_asset_path=model_path),
+    output_face_blendshapes=True,
+    output_facial_transformation_matrixes=True,
+    num_faces=1
+)
+detector = vision.FaceLandmarker.create_from_options(options)
+```
+
+---
+
+### Проблема 85: Ошибка FileNotFoundError при передаче путей с кириллицей в C++ ядро MediaPipe на Windows
+* **Симптом:** При вызове `vision.FaceLandmarker.create_from_options` с путем к файлу модели `.task`, расположенному внутри рабочей директории с кириллицей (например, `D:\ПРОФ\ВУЗ\ВКР\...`), выбрасывается исключение `FileNotFoundError: Unable to open file at D:\...\face_landmarker.task`.
+* **Причина:** Внутренний бинарный C++ компонент MediaPipe в Windows использует стандартный интерфейс файловых потоков без поддержки кодировки UTF-8 в строках путей, что делает невозможным чтение файлов из директорий с символами кириллицы.
+* **Решение:** Копировать файл модели во временный каталог с ASCII-путем (`tempfile.gettempdir()`) перед передачей в `BaseOptions`:
+```python
+import os, shutil, tempfile
+
+safe_path = os.path.join(tempfile.gettempdir(), os.path.basename(model_path))
+if not os.path.exists(safe_path) or os.path.getsize(safe_path) != os.path.getsize(model_path):
+    shutil.copyfile(model_path, safe_path)
+base_options = python.BaseOptions(model_asset_path=safe_path)
+```
+
+---
+
+### Проблема 86: Сбой чтения изображений cv2.imread на путях с кириллицей в Windows
+* **Симптом:** Функция `cv2.imread(path)` возвращает `None` и выводит в консоль предупреждение `[ WARN:0] global loadsave.cpp:278 cv::findDecoder imread_('...'): can't open/read file: check file path/integrity`.
+* **Причина:** Реализация `cv::imread` в OpenCV под Windows использует ANSI-функции файлового ввода/вывода (`fopen`), которые не обрабатывают пути с не-ASCII символами в путях Unicode.
+* **Решение:** Читать бинарный буфер через `np.fromfile` с последующим декодированием через `cv2.imdecode`:
+```python
+import cv2, numpy as np
+
+def safe_imread(path: str) -> np.ndarray:
+    buf = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+```
+
+---
+
+### Проблема 87: Сбой сохранения изображений cv2.imwrite на путях с кириллицей в Windows
+* **Симптом:** Функция `cv2.imwrite(path, img)` возвращает `False` или выводит предупреждение `[ WARN:0] can't open/create file for writing`, файл на диск не записывается.
+* **Причина:** Аналогично `imread`, функция `cv::imwrite` в OpenCV под Windows использует ANSI-функции файловой системы, не поддерживающие символы кириллицы в путях.
+* **Решение:** Кодировать изображение в бинарный буфер через `cv2.imencode`, затем записывать полученный массив байт через `tofile`:
+```python
+import cv2, numpy as np
+
+def safe_imwrite(path: str, img_bgr: np.ndarray, ext: str = ".png") -> bool:
+    is_success, buf = cv2.imencode(ext, img_bgr)
+    if not is_success:
+        return False
+    buf.tofile(path)
+    return True
+```
+
+---
+
+### Проблема 88: Исключение AttributeError: 'OutStream' object has no attribute 'reconfigure' в ядре Jupyter (ipykernel)
+* **Симптом:** При вызове `sys.stdout.reconfigure(encoding='utf-8')` внутри ячейки Jupyter блок падает с ошибкой `AttributeError: 'OutStream' object has no attribute 'reconfigure'`.
+* **Причина:** Внутри ipykernel поток `sys.stdout` подменен на `ipykernel.iostream.OutStream`, который передает данные через ZeroMQ и не имеет метода `reconfigure`, в отличие от стандартного `io.TextIOWrapper`.
+* **Решение:** Проверять наличие атрибута перед переконфигурацией или настраивать параметры кодировки ядра через переменные окружения:
+```python
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
+```
+
+---
+
+### Проблема 89: Смещение центра кропа глаза при использовании cv2.getRotationMatrix2D со масштабированием
+* **Симптом:** При центрировании глаза кроп оказывается смещен на сотни пикселей в сторону лба или виска, а радужка глаза не попадает в окно обрезки.
+* **Причина:** Функция OpenCV `cv2.getRotationMatrix2D(center, angle, scale)` создает матрицу поворота и масштабирования *относительно* точки `center = (cx, cy)`. При умножении этой матрицы на точку `(cx, cy)` результат равен `(cx, cy)`. Если к компонентам переноса ошибочно прибавить `(W/2 - cx * scale)` вместо `(W/2 - cx)`, точка `(cx, cy)` смещается на `(1 - scale) * cx`, что при `scale > 1` уводит окно обрезки от глаза.
+* **Решение:** Правильная трансляция центра в целевой центр кропа $(W/2, H/2)$:
+```python
+M = cv2.getRotationMatrix2D((float(cx), float(cy)), float(angle_deg), float(scale))
+M[0, 2] += (target_w / 2.0) - cx
+M[1, 2] += (target_h / 2.0) - cy
+```
+
+
+
+
+
 

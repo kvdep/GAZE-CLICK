@@ -12,7 +12,7 @@ import numpy as np
 
 
 PROJECT_ROOT = Path(r"D:\ПРОФ\ВУЗ\ВКР\mvp")
-NOTEBOOK_PATH = PROJECT_ROOT / "notebooks" / "aug" / "video_augmentation_lab_old_comparison.ipynb"
+NOTEBOOK_PATH = PROJECT_ROOT / "notebooks" / "prepare_data" / "aug" / "video_augmentation_lab_old_comparison.ipynb"
 
 
 def load_notebook_and_helpers():

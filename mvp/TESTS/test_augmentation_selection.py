@@ -57,7 +57,7 @@ def test_reviewed_preset_and_all_transform_parameters_construct():
 
 
 def test_notebook_demos_match_training_preset():
-    notebook_path=Path(__file__).resolve().parents[1]/'notebooks/aug/video_augmentation_lab.ipynb'
+    notebook_path=Path(__file__).resolve().parents[1]/'notebooks/prepare_data/aug/old/video_augmentation_lab.ipynb'
     notebook=json.loads(notebook_path.read_text(encoding='utf-8'))
     configs_cell=''.join(notebook['cells'][2]['source'])
     tree=ast.parse(configs_cell)

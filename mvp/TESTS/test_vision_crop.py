@@ -60,22 +60,33 @@ def test_square_face_crop_returns_rgb_square():
 
 
 def test_head_pose_exposes_pitch_yaw_in_model_order():
-    yaw = 0.3
-    rotation_z = np.array(
-        [[np.cos(yaw), -np.sin(yaw), 0.0],
-         [np.sin(yaw), np.cos(yaw), 0.0],
-         [0.0, 0.0, 1.0]],
+    angle = 0.25
+    rotation_x = np.array(
+        [[1.0, 0.0, 0.0],
+         [0.0, np.cos(angle), -np.sin(angle)],
+         [0.0, np.sin(angle), np.cos(angle)]],
     )
-    roll, pitch, measured_yaw = rotation_matrix_to_head_pose_rad(rotation_z)
+    roll, pitch, yaw = rotation_matrix_to_head_pose_rad(1.7 * rotation_x)
+    assert abs(float(roll)) < 1e-6
+    assert abs(float(pitch) + angle) < 1e-6
+    assert abs(float(yaw)) < 1e-6
+
+    rotation_y = np.array(
+        [[np.cos(angle), 0.0, np.sin(angle)],
+         [0.0, 1.0, 0.0],
+         [-np.sin(angle), 0.0, np.cos(angle)]],
+    )
+    roll, pitch, yaw = rotation_matrix_to_head_pose_rad(rotation_y)
     assert abs(float(roll)) < 1e-6
     assert abs(float(pitch)) < 1e-6
-    assert abs(float(measured_yaw) - yaw) < 1e-6
+    assert abs(float(yaw) + angle) < 1e-6
 
-    pitch_value = -0.2
-    rotation_y = np.array(
-        [[np.cos(pitch_value), 0.0, np.sin(pitch_value)],
-         [0.0, 1.0, 0.0],
-         [-np.sin(pitch_value), 0.0, np.cos(pitch_value)]],
+    rotation_z = np.array(
+        [[np.cos(angle), -np.sin(angle), 0.0],
+         [np.sin(angle), np.cos(angle), 0.0],
+         [0.0, 0.0, 1.0]],
     )
-    _, measured_pitch, _ = rotation_matrix_to_head_pose_rad(rotation_y)
-    assert abs(float(measured_pitch) - pitch_value) < 1e-6
+    roll, pitch, yaw = rotation_matrix_to_head_pose_rad(rotation_z)
+    assert abs(float(roll) + angle) < 1e-6
+    assert abs(float(pitch)) < 1e-6
+    assert abs(float(yaw)) < 1e-6

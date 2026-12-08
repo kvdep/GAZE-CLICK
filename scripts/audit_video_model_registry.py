@@ -94,18 +94,28 @@ with opener.open(URL, timeout=30) as response:
 if not sheet or len(sheet[0]) < 3:
     raise ValueError("Google Sheet export does not contain expected model/input columns")
 
+header = [cell.strip() for cell in sheet[0]]
+if "Название модели / Архитектура" not in header or "input" not in header:
+    raise ValueError(f"Google Sheet header missing required columns: {header}")
+model_col = header.index("Название модели / Архитектура")
+input_col = header.index("input")
+
 video_rows = []
+experiment_rows = []
 for sheet_row, row in enumerate(sheet[1:], start=2):
-    if len(row) < 3 or "видео" not in row[2].casefold():
+    if len(row) <= max(model_col, input_col) or "видео" not in row[input_col].casefold():
         continue
-    name = row[1].strip()
+    name = row[model_col].strip()
+    if "(Tier " in name:
+        experiment_rows.append((sheet_row, name))
+        continue
     if name not in MODELS:
         raise ValueError(f"Video model in Google Sheet is absent from registry: {name!r} (row {sheet_row})")
     temporal, source = MODELS[name]
     video_rows.append({
         "model": name,
         "sheet_row": sheet_row,
-        "input": row[2].strip(),
+        "input": row[input_col].strip(),
         "temporal": temporal,
         "source": source,
     })

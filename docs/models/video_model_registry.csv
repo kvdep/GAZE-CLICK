@@ -1,19 +1,19 @@
 ﻿model,sheet_row,input,temporal,source
-ST-Gaze + SCPT (Personnic & Bâce),16,видео (16 кадров),ST-Gaze temporal eye+face features with SCPT personalization,https://openaccess.thecvf.com/content/WACV2026/papers/Personnic_Learning_Spatio-temporal_Feature_Representations_for_Video-based_Gaze_Estimation_WACV_2026_paper.pdf
-GazeShift (VR Domain Adaptation),18,видео (16 кадров),16-frame near-eye IR video; unsupervised domain adaptation,https://github.com/gazeshift3/gazeshift
-EyeTAG (Kinematic Prior + CCAF),20,видео (48 кадров),causal trajectory-aware Transformer; 48-frame author protocol,https://github.com/peter8366/EyeTAG
-EMC-Gaze (EGNN Landmark Graph),21,видео (16 кадров),FaceMesh landmark graph and session calibration; sheet records 16 frames,https://github.com/beeyuun/EMC-Gaze
-DGAGaze (ResNet-18 + GATA),22,видео (8 кадров),dual-stream differential attention and geometry-aware temporal alignment; 8 frames,https://github.com/bobo5349016-stack/DGAGaze
-OpenFace 3.0 (Multitask ViT),23,видео (16 кадров),"face-level multitask gaze model; sheet records 16 frames, official API is frame based",https://github.com/CMU-MultiComp-Lab/OpenFace-3.0
-STAGE (SAM Attention + Gaussian Proc),29,видео (7 кадров),"spatial attention, temporal features and Gaussian-process personalization; 7 frames",https://github.com/jswati31/stage
-MCGaze (Spatial-Temporal R-50),30,видео (7 кадров),head/face/eye spatial-temporal model; 7 frames,https://github.com/zgchen33/MCGaze
-GLC (SlowFast + Transformer),33,видео (16 кадров),SlowFast plus Transformer for egocentric gaze target localization; 16 frames,https://github.com/BolinLai/GLC
-HDU_CS / EVE_SCPT (EyeNet + SCPT),37,видео (16 кадров),EyeNet with self-calibration and person-specific transform; 16 frames,https://github.com/bjj9/EVE_SCPT
-EyeNet-GRU (ResNet-18 + GRU),38,видео (16 кадров),causal GRU; 16 frames,https://github.com/swook/EVE
-EyeNet + GazeRefineNet (EVE Refine),39,видео (16 кадров + экран),recurrent eye model with screen-video input; 16 frames,https://github.com/swook/EVE
-Gaze360 (LSTM Sequence T=7),40,видео (7 кадров),bidirectional LSTM; 7 frames,https://github.com/erkil1452/gaze360
-Differential Gaze — временная модель PRECOG,43,видео лица + калибровочные кадры,temporal gaze model with calibration frames,https://arxiv.org/abs/2610.11036
-ARGaze,44,видео сцены от первого лица; без изображения глаз,causal egocentric scene-video model; no eye image input,https://arxiv.org/abs/2602.05132
-ST-Gaze (без SCPT),45,видео лица и глаз; одна камера,eye/face spatio-temporal model; GRU; single camera,https://u0172623.pages.gitlab.kuleuven.be/ST-Gaze/
-FE-NET (Ren et al.),46,видео лица и глаз; GRU,face/eye temporal model with GRU,https://doi.org/10.1109/ACCESS.2023.3317013
-STTDN (Static Transformer Temporal Differential Network),47,видео лица и глаз; статическая и временная ветви,static and temporal branches for face/eye video,https://www.mdpi.com/2227-7390/11/3/686
+EyeNet-GRU (ResNet-18 + GRU),19,видео (32 кадра),causal GRU; 16 frames,https://github.com/swook/EVE
+ST-Gaze (без SCPT),20,видео (32 кадра),eye/face spatio-temporal model; GRU; single camera,https://u0172623.pages.gitlab.kuleuven.be/ST-Gaze/
+ST-Gaze + SCPT (Personnic & Bâce),21,видео (16 кадров),ST-Gaze temporal eye+face features with SCPT personalization,https://openaccess.thecvf.com/content/WACV2026/papers/Personnic_Learning_Spatio-temporal_Feature_Representations_for_Video-based_Gaze_Estimation_WACV_2026_paper.pdf
+EyeTAG (Kinematic Prior + CCAF),23,видео (48 кадров),causal trajectory-aware Transformer; 48-frame author protocol,https://github.com/peter8366/EyeTAG
+DGAGaze (ResNet-18 + GATA),24,видео (8 кадров),dual-stream differential attention and geometry-aware temporal alignment; 8 frames,https://github.com/bobo5349016-stack/DGAGaze
+OpenFace 3.0 (Multitask ViT),25,видео (16 кадров),"face-level multitask gaze model; sheet records 16 frames, official API is frame based",https://github.com/CMU-MultiComp-Lab/OpenFace-3.0
+Differential Gaze — временная модель PRECOG,26,видео (16 кадров),temporal gaze model with calibration frames,https://arxiv.org/abs/2610.11036
+FE-NET (Ren et al.),27,видео (16 кадров),face/eye temporal model with GRU,https://doi.org/10.1109/ACCESS.2023.3317013
+STTDN (Static Transformer Temporal Differential Network),28,видео (16 кадров),static and temporal branches for face/eye video,https://www.mdpi.com/2227-7390/11/3/686
+STAGE (SAM Attention + Gaussian Proc),31,видео (7 кадров),"spatial attention, temporal features and Gaussian-process personalization; 7 frames",https://github.com/jswati31/stage
+MCGaze (Spatial-Temporal R-50),32,видео (7 кадров),head/face/eye spatial-temporal model; 7 frames,https://github.com/zgchen33/MCGaze
+HDU_CS / EVE_SCPT (EyeNet + SCPT),38,видео (16 кадров),EyeNet with self-calibration and person-specific transform; 16 frames,https://github.com/bjj9/EVE_SCPT
+GazeShift (VR Domain Adaptation),40,видео (16 кадров),16-frame near-eye IR video; unsupervised domain adaptation,https://github.com/gazeshift3/gazeshift
+EMC-Gaze (EGNN Landmark Graph),42,видео (16 кадров),FaceMesh landmark graph and session calibration; sheet records 16 frames,https://github.com/beeyuun/EMC-Gaze
+GLC (SlowFast + Transformer),46,видео (16 кадров),SlowFast plus Transformer for egocentric gaze target localization; 16 frames,https://github.com/BolinLai/GLC
+EyeNet + GazeRefineNet (EVE Refine),47,видео (16 кадров),recurrent eye model with screen-video input; 16 frames,https://github.com/swook/EVE
+Gaze360 (LSTM Sequence T=7),48,видео (7 кадров),bidirectional LSTM; 7 frames,https://github.com/erkil1452/gaze360
+ARGaze,49,видео (16 кадров),causal egocentric scene-video model; no eye image input,https://arxiv.org/abs/2602.05132

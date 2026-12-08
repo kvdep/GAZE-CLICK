@@ -115,20 +115,37 @@ def square_face_crop(image_rgb, landmarks_px, size=(128, 128), context_scale=1.0
     )
 
 
-def rotation_matrix_to_head_pose_rad(rotation):
-    """Return MediaPipe Euler angles in explicit ``roll, pitch, yaw`` order."""
-    rotation = np.asarray(rotation, dtype=np.float64)
-    if rotation.shape != (3, 3) or not np.isfinite(rotation).all():
-        raise ValueError('rotation must be a finite 3x3 matrix')
-    cosine_pitch = np.hypot(rotation[0, 0], rotation[1, 0])
-    return np.array(
-        [
-            np.arctan2(rotation[2, 1], rotation[2, 2]),
-            np.arctan2(-rotation[2, 0], cosine_pitch),
-            np.arctan2(rotation[1, 0], rotation[0, 0]),
-        ],
-        dtype=np.float32,
+def rotation_matrix_to_cv_rotation(rotation, max_relative_anisotropy=0.05):
+    """Orthonormalize MediaPipe 3x3/4x4 matrix and map axes to OpenCV camera frame."""
+    matrix = np.asarray(rotation, dtype=np.float64)
+    if matrix.shape not in ((3, 3), (4, 4)) or not np.isfinite(matrix).all():
+        raise ValueError('rotation must be a finite 3x3 or 4x4 matrix')
+    u, s, vh = np.linalg.svd(matrix[:3, :3])
+    if s.min() < 1e-10 or (s.max() - s.min()) / s.mean() > max_relative_anisotropy:
+        raise ValueError('rotation matrix scale is degenerate or anisotropic')
+    proper = u @ vh
+    if np.linalg.det(proper) < 0:
+        raise ValueError('rotation matrix represents a reflection')
+    # MediaPipe camera axes are (x right, y up, z toward camera); OpenCV/EVE uses (x right, y down, z forward).
+    mp_to_cv = np.diag([1.0, -1.0, -1.0])
+    r_cv = mp_to_cv @ proper @ mp_to_cv
+    return r_cv, proper
+
+
+def rotation_matrix_to_head_pose_rad(rotation, max_relative_anisotropy=0.05):
+    """Convert MediaPipe facial transform matrix to OpenCV camera ``[roll, pitch, yaw]`` radians."""
+    r_cv, proper = rotation_matrix_to_cv_rotation(
+        rotation, max_relative_anisotropy=max_relative_anisotropy,
     )
+    mp_to_cv = np.diag([1.0, -1.0, -1.0])
+    normal = -mp_to_cv @ proper[:, 2]
+    normal /= np.linalg.norm(normal)
+    pitch = np.arctan2(normal[1], np.hypot(normal[0], normal[2]))
+    yaw = np.arctan2(normal[0], normal[2])
+    roll = np.arctan2(r_cv[1, 0], r_cv[0, 0])
+    return np.array([roll, pitch, yaw], dtype=np.float32)
+
+
 class Eyes:
     """Run FaceLandmarker once per frame and return RGB+mask square eye+brow patches."""
 
@@ -164,8 +181,11 @@ class Eyes:
         ]
         face_patch = square_face_crop(rgb, landmarks, self.size)
         head_pose = None
+        head_rotation_cv = None
         if result.facial_transformation_matrixes:
             rotation = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)[:3, :3]
+            head_rotation_cv, _ = rotation_matrix_to_cv_rotation(rotation)
+            head_rotation_cv = head_rotation_cv.astype(np.float32)
             head_pose = rotation_matrix_to_head_pose_rad(rotation)
         return {
             "patches": np.stack([crop["patch"] for crop in crops]),
@@ -177,5 +197,6 @@ class Eyes:
             "face_patch": face_patch,
             "head_pose_rad": head_pose,
             "head_angles_rad": None if head_pose is None else head_pose[[1, 2]].copy(),
+            "head_rotation_cv": head_rotation_cv,
             "landmarks_px": landmarks,
         }

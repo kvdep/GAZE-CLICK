@@ -1,0 +1,130 @@
+import csv
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import torch
+
+MVP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(MVP))
+
+from gaze_pipeline.google_sheets_sync import (
+    EXPECTED_PHOTO_PITCH_SIGNS,
+    HEADERS,
+    SYNTHETIC_VIDEO_SOURCE,
+    col_letter,
+    find_model_row,
+    prepare_metrics,
+    resolve_sheet_row_spec,
+    write_evaluation_manifest,
+)
+
+
+def _create_verified_run(run_dir: Path, *, model="EyeNet-GRU", tier=1, backbone="yolo26s"):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config = {
+        "model": model,
+        "tier": tier,
+        "selected_backbone": backbone,
+        "window_length": 32,
+        "train_steps_per_epoch": 2,
+        "epochs": 1,
+        "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
+    }
+    (run_dir / "training_config.json").write_text(json.dumps(config), encoding="utf-8")
+    (run_dir / "evaluation_scope.json").write_text(
+        json.dumps({"test_uses_video_only": True, "test_window_count_by_source": {"SYNTHETIC_OWN_VIDEO": 3}}),
+        encoding="utf-8",
+    )
+    (run_dir / "test_prediction_counts.json").write_text(json.dumps({"SYNTHETIC_OWN_VIDEO": 4}), encoding="utf-8")
+    with (run_dir / "train_metrics.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["epoch", "batch", "source", "loss"])
+        writer.writerow([0, 0, "EVE", 0.1])
+        writer.writerow([0, 1, "SYNTHETIC_OWN_VIDEO", 0.08])
+
+    torch.save(
+        {"format_version": 1, "metadata": config, "progress": {"epoch": 1, "global_step": 2}},
+        run_dir / "latest_resume.pt",
+    )
+    preds = pd.DataFrame([
+        {
+            "recording": "aoi_take01", "frame_left": 0, "frame_right": 0,
+            "timestamp_left": 0.0, "timestamp_right": 0.0, "stream": 0,
+            "target_pitch": 0.0, "target_yaw": 0.0,
+            "prediction_pitch": 0.0, "prediction_yaw": 0.1, "error_deg": 5.72957795,
+        },
+        {
+            "recording": "aoi_take01", "frame_left": 2, "frame_right": 2,
+            "timestamp_left": 0.1, "timestamp_right": 0.1, "stream": 0,
+            "target_pitch": 0.1, "target_yaw": -0.1,
+            "prediction_pitch": 0.1, "prediction_yaw": 0.0, "error_deg": 5.700965,
+        },
+    ])
+    preds_path = run_dir / "test_synthetic_own_video_unique_central_context.csv"
+    preds.to_csv(preds_path, index=False, encoding="utf-8-sig")
+
+    from gaze_pipeline.training_metrics import summarize_prediction_csv
+
+    summary = summarize_prediction_csv(preds_path, source=SYNTHETIC_VIDEO_SOURCE)
+    summary["unique_frame_stream_rows"] = len(preds)
+    summary["input_prediction_rows"] = 4
+    pd.DataFrame([summary]).to_csv(run_dir / "test_summary_unique_central_context.csv", index=False, encoding="utf-8-sig")
+
+
+def test_resolve_sheet_row_spec_covers_all_models_and_tiers():
+    assert set(EXPECTED_PHOTO_PITCH_SIGNS) == {"MPIIFACEGAZE", "COLUMBIAGAZE"}
+    assert resolve_sheet_row_spec({"model": "EyeNet-GRU", "tier": 2, "window_length": 32})["model_name"] == "EyeNet-GRU (ResNet-18 + GRU)"
+    assert resolve_sheet_row_spec({"model": "ST-Gaze", "tier": 2, "window_length": 32})["model_name"] == "ST-Gaze (без SCPT)"
+    assert resolve_sheet_row_spec({"model": "HDU_CS / EVE_SCPT", "tier": 2, "window_length": 16})["model_name"] == "HDU_CS / EVE_SCPT (EyeNet + SCPT)"
+    assert resolve_sheet_row_spec({"model": "ST-Gaze + SCPT", "tier": 2, "window_length": 16})["model_name"] == "ST-Gaze + SCPT (Personnic & Bâce)"
+    assert resolve_sheet_row_spec({"model": "EyeTAG", "tier": 1, "selected_backbone": "resnet18", "window_length": 32})["model_name"] == "EyeTAG (Tier 1, resnet18 + adapter)"
+    assert resolve_sheet_row_spec({"model": "DGAGaze", "tier": 0, "window_length": 8})["model_name"] == "DGAGaze (Tier 0, scratch)"
+    assert resolve_sheet_row_spec({"model": "STAGE", "tier": 1, "selected_backbone": "resnet18", "window_length": 7})["input"] == "видео (7 кадров)"
+    assert resolve_sheet_row_spec({"model": "EyeNet-GRU", "tier": 1, "selected_backbone": "yolo26n", "window_length": 32})["model_name"] == "EyeNet-GRU (Tier 1, YOLO26n + adapter)"
+    assert resolve_sheet_row_spec({"model": "EyeNet-GRU", "tier": 1, "selected_backbone": "yolo26s", "window_length": 32})["model_name"] == "EyeNet-GRU (Tier 1, YOLO26s + adapter)"
+    assert resolve_sheet_row_spec({"model": "ST-Gaze", "tier": 1, "selected_backbone": "resnet18", "window_length": 32})["model_name"] == "ST-Gaze (Tier 1, resnet18 + adapter)"
+    assert resolve_sheet_row_spec({"model": "EyeNet-GRU", "tier": 0, "window_length": 32})["model_name"] == "EyeNet-GRU (Tier 0, scratch)"
+    assert resolve_sheet_row_spec({
+        "model": "ST-Gaze", "tier": 2, "window_length": 32,
+        "cross_view_placement": "after_gru", "cross_view_adapter_dim": 64, "cross_view_fusion_type": "mlp",
+    })["model_name"] == "ST-Gaze (без SCPT) [CV-mlp after_gru d=64]"
+
+
+def test_manifest_and_prepare_metrics_validate_and_reject_incomplete_runs(tmp_path):
+    run_dir = tmp_path / "run_ok"
+    _create_verified_run(run_dir, model="EyeNet-GRU", tier=1, backbone="yolo26s")
+
+    with pytest.raises(ValueError, match="exact range"):
+        write_evaluation_manifest(run_dir, [0, 2], 3)
+
+    manifest_path = write_evaluation_manifest(run_dir, [0, 1, 2], 3)
+    assert manifest_path.is_file()
+
+    values, manifest, spec = prepare_metrics(run_dir)
+    assert spec["model_name"] == "EyeNet-GRU (Tier 1, YOLO26s + adapter)"
+    assert manifest["windows_processed"] == 3
+    assert abs(values["mean"] - 5.715271475) < 1e-6
+
+    bad_config = json.loads((run_dir / "training_config.json").read_text(encoding="utf-8"))
+    bad_config["photo_pitch_signs"]["COLUMBIAGAZE"] = 1.0
+    (run_dir / "training_config.json").write_text(json.dumps(bad_config), encoding="utf-8")
+    with pytest.raises(ValueError, match="photo_pitch_signs"):
+        prepare_metrics(run_dir)
+
+
+def test_find_model_row_and_col_letter():
+    assert col_letter(0) == "A"
+    assert col_letter(7) == "H"
+    assert col_letter(26) == "AA"
+    rows = [
+        list(HEADERS.values()),
+        ["EyeNet-GRU (Tier 1, YOLO26n + adapter)", "видео", "17.7", "17.2", "-2.3"],
+    ]
+    row_num, cols = find_model_row(rows, "EyeNet-GRU (Tier 1, YOLO26n + adapter)")
+    assert row_num == 2
+    assert cols["mean"] == 2
+    missing_row, _ = find_model_row(rows, "ST-Gaze (Tier 1, resnet18 + adapter)")
+    assert missing_row is None

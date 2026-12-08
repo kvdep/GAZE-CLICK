@@ -9,6 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .augmentation_selection import augment_eye_streams
+from .perspective_normalization import normalize_frame_perspective, rotate_pitchyaw
 from .vision import FaceFrameUnavailableError
 
 
@@ -95,22 +96,27 @@ def _empty_face_frame(extractor, with_faces):
         'patches': np.zeros((2, height, width, 4), dtype=np.uint8),
         'masks': np.zeros((2, height, width), dtype=np.uint8),
         'head_angles_rad': np.zeros(2, dtype=np.float32),
+        'norm_head_angles': np.zeros((2, 2), dtype=np.float32),
+        'R_norm': np.broadcast_to(np.eye(3, dtype=np.float32), (2, 3, 3)).copy(),
         '_frame_valid': False,
     }
     if with_faces:
         result['face_patch'] = np.zeros((height, width, 3), dtype=np.uint8)
+        result['norm_face_patch'] = np.zeros((height, width, 3), dtype=np.uint8)
     return result
 
 
 def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
-               cache_namespace=None, cache_capacity=0, allow_missing_face_frames=False):
-    patches, faces, masks, heads, frame_validity = [], [], [], [], []
+               cache_namespace=None, cache_capacity=0, allow_missing_face_frames=False,
+               perspective_normalization=False, camera_K=None):
+    patches, faces, masks, heads, frame_validity, r_norms = [], [], [], [], [], []
     if not frame_indices:
         raise ValueError('empty frame window')
     previous_index = None
+    output_size = tuple(int(v) for v in getattr(extractor, 'size', (128, 128)))
     for frame_index in frame_indices:
         frame_index = int(frame_index)
-        cache_key = (str(cache_namespace), frame_index)
+        cache_key = (str(cache_namespace), frame_index, bool(perspective_normalization))
         processed = frame_cache.get(cache_key) if frame_cache is not None else None
         if processed is not None:
             frame_cache.move_to_end(cache_key)
@@ -125,31 +131,65 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
                 raise ValueError(f'cannot decode video frame {frame_index}')
             try:
                 processed = extractor(bgr)
+                if processed['head_angles_rad'] is None:
+                    raise FaceFrameUnavailableError(
+                        f'MediaPipe returned no face pose at frame {frame_index}'
+                    )
+                if perspective_normalization:
+                    if processed.get('head_rotation_cv') is None:
+                        raise FaceFrameUnavailableError(
+                            f'MediaPipe returned no rotation matrix at frame {frame_index}'
+                        )
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    persp = normalize_frame_perspective(
+                        rgb,
+                        processed['landmarks_px'],
+                        processed['head_rotation_cv'],
+                        camera_K=camera_K,
+                        output_size=output_size,
+                        include_face=with_faces,
+                    )
+                    processed = dict(processed)
+                    processed['norm_patches'] = persp['patches_rgb']
+                    processed['norm_head_angles'] = persp['head_angles_norm']
+                    processed['R_norm'] = persp['R_norm'].astype(np.float32)
+                    if with_faces:
+                        processed['norm_face_patch'] = persp['face_rgb']
             except FaceFrameUnavailableError:
                 if not allow_missing_face_frames:
                     raise
                 processed = _empty_face_frame(extractor, with_faces)
             else:
                 processed['_frame_valid'] = True
-        if processed['head_angles_rad'] is None:
-            if not allow_missing_face_frames:
-                raise FaceFrameUnavailableError(
-                    f'MediaPipe returned no face pose at frame {frame_index}'
-                )
-            processed = _empty_face_frame(extractor, with_faces)
         if frame_cache is not None and cache_capacity > 0:
             frame_cache[cache_key] = processed
             frame_cache.move_to_end(cache_key)
             while len(frame_cache) > cache_capacity:
                 frame_cache.popitem(last=False)
-        patches.append(processed['patches'][..., :3])
+        if perspective_normalization and processed.get('_frame_valid', True):
+            patches.append(processed['norm_patches'])
+            heads.append(processed['norm_head_angles'])
+            r_norms.append(processed['R_norm'])
+        elif perspective_normalization:
+            patches.append(processed['patches'][..., :3])
+            heads.append(processed['norm_head_angles'])
+            r_norms.append(processed['R_norm'])
+        else:
+            patches.append(processed['patches'][..., :3])
+            heads.append(processed['head_angles_rad'])
         masks.append(processed['masks'])
-        heads.append(processed['head_angles_rad'])
         frame_validity.append(bool(processed.get('_frame_valid', True)))
         if with_faces:
-            faces.append(processed['face_patch'])
+            if perspective_normalization and 'norm_face_patch' in processed:
+                faces.append(processed['norm_face_patch'])
+            else:
+                faces.append(processed['face_patch'])
         previous_index = frame_index
     result = (np.asarray(patches), np.asarray(faces), np.asarray(masks), np.asarray(heads))
+    if perspective_normalization:
+        if allow_missing_face_frames:
+            return (*result, np.asarray(frame_validity, dtype=bool), np.asarray(r_norms, dtype=np.float32))
+        return (*result, np.asarray(r_norms, dtype=np.float32))
     if allow_missing_face_frames:
         return (*result, np.asarray(frame_validity, dtype=bool))
     return result
@@ -172,7 +212,8 @@ class SyntheticOwnVideoDataset(Dataset):
 
     def __init__(self, root, extractor, split='train', subjects=None, length=32, stride=8,
                  frame_step=2, seed=42, augmentation_configs=None, max_augmentations=2,
-                 include_faces=False, frame_cache_capacity=128):
+                 include_faces=False, frame_cache_capacity=128,
+                 perspective_normalization=False, camera_K=None):
         self.root = Path(root)
         self.extractor = extractor
         self.length = int(length)
@@ -183,6 +224,8 @@ class SyntheticOwnVideoDataset(Dataset):
         self.augmentation_configs = augmentation_configs
         self.max_augmentations = int(max_augmentations)
         self.include_faces = bool(include_faces)
+        self.perspective_normalization = bool(perspective_normalization)
+        self.camera_K = None if camera_K is None else np.asarray(camera_K, dtype=np.float64)
         self.frame_cache_capacity = int(frame_cache_capacity)
         if self.frame_cache_capacity < 0:
             raise ValueError('frame_cache_capacity must be non-negative')
@@ -255,6 +298,7 @@ class SyntheticOwnVideoDataset(Dataset):
 
         images, faces, masks, heads, targets, valid, frame_pairs, timestamps = [], [], [], [], [], [], [], []
         centers = []
+        norm_rotations = []
         try:
             frame_ids = rows['frame_id'].astype(int).tolist()
             view_results = [
@@ -264,6 +308,8 @@ class SyntheticOwnVideoDataset(Dataset):
                     cache_namespace=video_paths[camera_index],
                     cache_capacity=self.frame_cache_capacity,
                     allow_missing_face_frames=True,
+                    perspective_normalization=self.perspective_normalization,
+                    camera_K=self.camera_K,
                 )
                 for camera_index, cap in enumerate(caps)
             ]
@@ -273,17 +319,28 @@ class SyntheticOwnVideoDataset(Dataset):
 
         for time_index, row in rows.iterrows():
             frame_images, frame_faces, frame_masks, frame_heads, frame_targets, frame_valid, frame_centers = [], [], [], [], [], [], []
+            frame_rotations = []
             for camera_index, (suffix, processed) in enumerate(zip(('leftcam', 'rightcam'), view_results)):
-                camera_patches, camera_faces, camera_masks, camera_heads, camera_frame_valid = processed
+                if self.perspective_normalization:
+                    camera_patches, camera_faces, camera_masks, camera_heads, camera_frame_valid, camera_r_norms = processed
+                    frame_heads.extend([camera_heads[time_index, 0], camera_heads[time_index, 1]])
+                    cam_r_eye = camera_r_norms[time_index]
+                else:
+                    camera_patches, camera_faces, camera_masks, camera_heads, camera_frame_valid = processed
+                    frame_heads.extend([camera_heads[time_index]] * 2)
+                    cam_r_eye = None
                 frame_images.extend(camera_patches[time_index])
                 frame_masks.extend(camera_masks[time_index])
-                frame_heads.extend([camera_heads[time_index]] * 2)
                 if self.include_faces:
                     frame_faces.append(camera_faces[time_index])
-                for eye in ('left', 'right'):
+                for eye_idx, eye in enumerate(('left', 'right')):
                     pitch = row[f'gaze_{eye}_cam_pitch_deg_{suffix}']
                     yaw = row[f'gaze_{eye}_cam_yaw_deg_{suffix}']
-                    frame_targets.append(synthetic_camera_angles_to_model(pitch, yaw))
+                    target_angles = synthetic_camera_angles_to_model(pitch, yaw)
+                    if cam_r_eye is not None:
+                        target_angles = rotate_pitchyaw(target_angles, cam_r_eye[eye_idx])
+                        frame_rotations.append(cam_r_eye[eye_idx])
+                    frame_targets.append(target_angles)
                     is_visible = bool(row[f'is_eye_{eye}_visible_{suffix}'])
                     camera_valid = bool(row[f'is_valid_sample_{suffix}'])
                     frame_valid.append(
@@ -299,6 +356,8 @@ class SyntheticOwnVideoDataset(Dataset):
             targets.append(frame_targets)
             valid.append(frame_valid)
             centers.append(frame_centers)
+            if cam_r_eye is not None:
+                norm_rotations.append(frame_rotations)
             if self.include_faces:
                 faces.append(frame_faces)
             frame_id = int(row.frame_id)
@@ -347,6 +406,8 @@ class SyntheticOwnVideoDataset(Dataset):
         if self.include_faces:
             face_array = np.asarray(faces, dtype=np.uint8).transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
             result['faces'] = torch.from_numpy(face_array)
+        if self.perspective_normalization:
+            result['norm_rotations'] = torch.from_numpy(np.asarray(norm_rotations, dtype=np.float32))
         return result
 
 
@@ -357,7 +418,8 @@ class PhotoGazeDataset(Dataset):
                  pitch_column, yaw_column, extractor, split='train', seed=42,
                  subject_path_column=None, subject_split=None, augmentation_configs=None,
                  max_augmentations=2, max_abs_pitch=np.pi / 2, max_abs_yaw=np.pi / 2,
-                 pitch_sign=1.0):
+                 pitch_sign=1.0, perspective_normalization=False, camera_K=None,
+                 camera_K_resolver=None):
         self.name = str(name)
         self.image_root = Path(image_root)
         self.image_path_column = image_path_column
@@ -368,6 +430,9 @@ class PhotoGazeDataset(Dataset):
         self.seed = int(seed)
         self.epoch = 0
         self.pitch_sign = float(pitch_sign)
+        self.perspective_normalization = bool(perspective_normalization)
+        self.camera_K = None if camera_K is None else np.asarray(camera_K, dtype=np.float64)
+        self.camera_K_resolver = camera_K_resolver
         if self.pitch_sign not in (-1.0, 1.0):
             raise ValueError('pitch_sign must be either -1.0 or 1.0')
         if isinstance(metadata_path, pd.DataFrame):
@@ -451,23 +516,57 @@ class PhotoGazeDataset(Dataset):
             face_detected = False
         if processed['head_angles_rad'] is None:
             raise ValueError(f'MediaPipe returned no pose for {self.name} image: {path}')
-        images = processed['patches'][..., :3][None]
+
+        target = photo_gaze_angles_to_model(
+            float(row['_pitch_model']), float(row['_yaw_model']), self.pitch_sign,
+        )
+        size = getattr(self.extractor, 'size', (128, 128))
+        out_size = (int(size), int(size)) if np.isscalar(size) else (int(size[0]), int(size[1]))
+        norm_rotations = np.broadcast_to(np.eye(3, dtype=np.float32), (1, 2, 3, 3)).copy()
+        if face_detected and self.perspective_normalization:
+            if processed.get('head_rotation_cv') is None:
+                raise ValueError(f'MediaPipe returned no rotation matrix for {self.name} image: {path}')
+            cam_K = (
+                self.camera_K_resolver(row, bgr.shape[1], bgr.shape[0])
+                if self.camera_K_resolver is not None
+                else self.camera_K
+            )
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            persp = normalize_frame_perspective(
+                rgb,
+                processed['landmarks_px'],
+                processed['head_rotation_cv'],
+                camera_K=cam_K,
+                output_size=out_size,
+                include_face=True,
+            )
+            images = persp['patches_rgb'][None]
+            face_patch = persp['face_rgb']
+            head_angles = persp['head_angles_norm'][None]
+            norm_rotations = persp['R_norm'].astype(np.float32)[None]
+            target_pair = np.stack([
+                rotate_pitchyaw(target, persp['R_norm'][eye_idx])
+                for eye_idx in range(2)
+            ], axis=0)[None]
+        else:
+            images = processed['patches'][..., :3][None]
+            face_patch = processed['face_patch']
+            head_angles = np.broadcast_to(processed['head_angles_rad'], (1, 2, 2)).copy()
+            target_pair = np.broadcast_to(target, (1, 2, 2)).copy()
+
         seed = self.seed + self.epoch * len(self) + int(index)
         selected = []
         if face_detected and self.augmentation_configs is not None:
             images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
         images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
-        target = photo_gaze_angles_to_model(
-            float(row['_pitch_model']), float(row['_yaw_model']), self.pitch_sign,
-        )
-        return {
+        result = {
             'images': torch.from_numpy(images),
-            'head_angles': torch.from_numpy(np.broadcast_to(processed['head_angles_rad'], (1, 2, 2)).copy()),
-            'targets': torch.from_numpy(np.broadcast_to(target, (1, 2, 2)).copy()),
+            'head_angles': torch.from_numpy(head_angles.astype(np.float32)),
+            'targets': torch.from_numpy(target_pair.astype(np.float32)),
             'valid': torch.full((1, 2), face_detected, dtype=torch.bool),
             'face_detection_valid': torch.tensor(face_detected, dtype=torch.bool),
             'masks': torch.from_numpy(processed['masks'][None]),
-            'faces': torch.from_numpy(processed['face_patch'][None, None].transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0),
+            'faces': torch.from_numpy(face_patch[None, None].transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0),
             'frame_pairs': torch.zeros((1, 2), dtype=torch.int64),
             'timestamps': torch.zeros((1, 2), dtype=torch.float64),
             'augmentation_seed': seed,
@@ -476,3 +575,6 @@ class PhotoGazeDataset(Dataset):
             'source': self.name,
             'image_path': str(path),
         }
+        if self.perspective_normalization:
+            result['norm_rotations'] = torch.from_numpy(norm_rotations)
+        return result

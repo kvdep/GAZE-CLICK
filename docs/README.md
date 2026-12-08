@@ -15,6 +15,8 @@
 ```
 docs/
 ├── README.md                                   # Настоящее оглавление
+├── AGENTS/                                   # Памятка для агентов
+│   └── AGENTS.md                             # Google Sheets, .ipynb->1:1 .py, среда, конвенции
 ├── guidelines/                                 # Системные регламенты, правила агентов, протоколы запретов
 │   ├── system_and_agent_guidelines.md          # Системное и техническое руководство по исследованию
 │   ├── prohibition_synthetic_metrics.md        # Протокол запрета синтетических данных и поддельных метрик
@@ -43,9 +45,11 @@ docs/
 │   ├── mobileone/                              # Кодовая база MobileOne / Qualcomm EyeGaze
 │   └── puregaze/                               # Кодовая база PureGaze (Cheng et al. / Akgül et al.)
 ├── benchmarks/                                 # Сводные таблицы точности и лидерборды
-│   ├── leaderboard.csv                         # Машиночитаемая таблица лидерборда 19 моделей
+│   ├── leaderboard.csv                         # Машиночитаемая таблица лидерборда 49 моделей
 │   ├── leaderboard.tsv                         # Таблица лидерборда с табуляцией
 │   └── README.md                               # Методология формирования лидерборда и условия тестов
+├── experimental_approaches/                    # Описание целевых экспериментальных подходов и пайплайнов
+│   └── dual_camera_mediapipe_video_pipeline.md # Стереопоток + MediaPipe + ring buffer + kappa + пересечение с экраном
 └── papers/                                     # Первоисточники научных статей (PDF, TXT, HTML)
     └── SOTA_GAZE_RESEARCH_AND_SYNTHESIS.md     # Научный анализ и декомпозиция литературы
 ```
@@ -79,8 +83,8 @@ docs/
 
 ## 4. [Каталог и реестр датасетов (datasets/)](file:///D:/ПРОФ/ВУЗ/ВКР/docs/datasets)
 В данном каталоге содержится информация о наборах данных:
-* [`catalog.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/datasets/catalog.md) — детальные паспорта датасетов: MPIIGaze, MPIIFaceGaze, GazeCapture, Columbia Gaze, EYEDIAP, EVE, RT-GENE, ETH-XGaze, Gaze360, OpenEDS. Содержит точные оптические параметры, разметку и ограничения.
-* [`registry_and_downloads.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/datasets/registry_and_downloads.md) — статус локального размещения датасетов на диске `E:\`, контрольные суммы, команды `curl` и ссылки на зеркала.
+* [`catalog.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/datasets/catalog.md) — детальные паспорта датасетов: MPIIGaze, MPIIFaceGaze, GazeCapture, Columbia Gaze, EYEDIAP, EVE, RT-GENE, ETH-XGaze, Gaze360, OpenEDS. Содержит точные оптические параметры, разметку и ограничения. Для каждого исключённого датасета в `DATA/<dataset>/UNUSABLE_README.md` зафиксированы причины непригодности (`RT-GENE`, `Gaze360`, `KatrychukVOG`, `LPW`, `SynthesEyes`, `MetaHumanGaze`, `ColumbiaGaze` дубль).
+* [`registry_and_downloads.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/datasets/registry_and_downloads.md) — статус локального размещения датасетов на диске `E:\` / `I:\`, контрольные суммы, команды `curl` и ссылки на зеркала.
 
 ---
 
@@ -104,3 +108,9 @@ docs/
 
 ## 7. [Первоисточники статей (papers/)](file:///D:/ПРОФ/ВУЗ/ВКР/docs/papers)
 Каталог содержит оригинальные статьи в формате PDF, текстовые выжимки TXT, HTML-страницы и сводный аналитический документ [`SOTA_GAZE_RESEARCH_AND_SYNTHESIS.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/papers/SOTA_GAZE_RESEARCH_AND_SYNTHESIS.md).
+
+---
+
+## 8. [Экспериментальные подходы (experimental_approaches/)](file:///D:/ПРОФ/ВУЗ/ВКР/docs/experimental_approaches)
+В данном каталоге фиксируются целевые экспериментальные схемы полного пайплайна и их фактическое состояние в коде:
+* [`dual_camera_mediapipe_video_pipeline.md`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/experimental_approaches/dual_camera_mediapipe_video_pipeline.md) — стереопоток двух камер + безмодельная триангуляция + MediaPipe (кроп глаза и мышц, поза головы) + ring buffer видеомодели + поправка $\kappa$ + пересечение лучей с экраном и выявленные разрывы в реализации.

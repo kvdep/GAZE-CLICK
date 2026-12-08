@@ -21,6 +21,7 @@ from torchvision.models.resnet import BasicBlock, ResNet
 from experiments.eve_geometry_audit import audit_timestamp_pairs
 from .augmentation_selection import augment_eye_streams
 from .multisource_video_data import eve_normalized_to_camera_model_target
+from .perspective_normalization import normalize_frame_perspective, rotate_pitchyaw
 from .vision import FaceFrameUnavailableError
 
 
@@ -30,6 +31,10 @@ class EyeNet(nn.Module):
         super().__init__()
         self.cnn_layers = ResNet(BasicBlock, [2, 2, 2, 2], num_classes=128, norm_layer=nn.InstanceNorm2d)
         self.video_adapter = None
+        self.cross_view_placement = 'none'
+        self.cross_view_before_temporal = None
+        self.cross_view_after_temporal = None
+        self.cross_view_after_gru = None
         self.freeze_spatial_backbone = False
         self.fc_common = nn.Sequential(nn.Linear(130,128), nn.SELU(inplace=True), nn.Linear(128,128))
         self.rnn_cells = nn.ModuleList([nn.GRUCell(128,128)])
@@ -52,15 +57,22 @@ class EyeNet(nn.Module):
         if head_angles.shape != (b,t,s,2):
             raise ValueError('head_angles must be B,T,S,2')
         features = self.cnn_layers(images.reshape(-1,3,128,128)).reshape(b,t,s,128)
+        if self.cross_view_before_temporal is not None:
+            features = self.cross_view_before_temporal(features)
         if self.video_adapter is not None:
             features = self.video_adapter(features)
+        if self.cross_view_after_temporal is not None:
+            features = self.cross_view_after_temporal(features)
         features = self.fc_common(torch.cat([features,head_angles], dim=-1))
         state = None
-        output=[]
+        gru_states = []
         for index in range(t):
             state = self.rnn_cells[0](features[:,index].reshape(b*s,128),state)
-            output.append((torch.pi / 2 * self.fc_to_gaze(state)).reshape(b,s,2))
-        return torch.stack(output, dim=1)
+            gru_states.append(state.reshape(b,s,128))
+        states = torch.stack(gru_states, dim=1)
+        if self.cross_view_after_gru is not None:
+            states = self.cross_view_after_gru(states)
+        return torch.pi / 2 * self.fc_to_gaze(states)
 
 
 class LowRankAdapter(nn.Module):
@@ -98,14 +110,40 @@ def load_pretrained_with_adapter(weights, rank=8, alpha=8):
     return model
 
 
-def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None, backbone_name='resnet18'):
+def build_eyenet_tier(
+    tier,
+    weights=None,
+    rank=8,
+    alpha=8,
+    backbone_dir=None,
+    backbone_name='resnet18',
+    cross_view_placement='none',
+    cross_view_adapter_dim=64,
+    cross_view_fusion_type='mlp',
+):
     """Build EyeNet from scratch, ImageNet backbone, or author gaze weights."""
+    from .cross_view_adapter import attach_cross_view_adapters
+
     if tier not in (0,1,2):
         raise ValueError('EyeNet tier must be 0, 1, or 2')
     if tier==2:
         if weights is None or not Path(weights).is_file():
             raise FileNotFoundError('Tier 2 requires the verified author EyeNet checkpoint')
-        return load_pretrained_with_adapter(weights,rank,alpha)
+        model = load_pretrained_with_adapter(weights,rank,alpha)
+        cross_view_modules = attach_cross_view_adapters(
+            model,
+            placement=cross_view_placement,
+            adapter_dim=cross_view_adapter_dim,
+            fusion_type=cross_view_fusion_type,
+        )
+        for module in cross_view_modules:
+            for parameter in module.parameters():
+                parameter.requires_grad_(True)
+        model._cross_view_parameters = sum(
+            parameter.numel() for module in cross_view_modules
+            for parameter in module.parameters() if parameter.requires_grad
+        )
+        return model
     model=EyeNet()
     if tier==1:
         from .video_backbones import VideoTemporalAdapter, build_video_gaze_encoder
@@ -117,23 +155,43 @@ def build_eyenet_tier(tier, weights=None, rank=8, alpha=8, backbone_dir=None, ba
         model.freeze_spatial_backbone=True
         for parameter in model.parameters():
             parameter.requires_grad_(False)
+        cross_view_modules = attach_cross_view_adapters(
+            model,
+            placement=cross_view_placement,
+            adapter_dim=cross_view_adapter_dim,
+            fusion_type=cross_view_fusion_type,
+        )
         spatial_adapter_modules=(list(encoder.spatial_adapters) if hasattr(encoder,'spatial_adapters')
                                  else [encoder.spatial_adapter])
         feature_projection_modules=([encoder.projections,encoder.fusion] if hasattr(encoder,'projections')
                                     else [encoder.projection])
         for module in (*spatial_adapter_modules,*feature_projection_modules,model.video_adapter,
-                       model.fc_common,model.rnn_cells,model.fc_to_gaze):
+                       *cross_view_modules,model.fc_common,model.rnn_cells,model.fc_to_gaze):
             for parameter in module.parameters():
                 parameter.requires_grad_(True)
         model._backbone_metadata=metadata
+        model._cross_view_parameters = sum(
+            parameter.numel() for module in cross_view_modules
+            for parameter in module.parameters() if parameter.requires_grad
+        )
         model._peft_adapter_parameters=sum(
-            parameter.numel() for module in (*spatial_adapter_modules,model.video_adapter)
+            parameter.numel() for module in (*spatial_adapter_modules,model.video_adapter,*cross_view_modules)
             for parameter in module.parameters() if parameter.requires_grad
         )
         model._backbone_tensors_loaded=len(encoder.state_dict())
         return model
     for parameter in model.parameters():
         parameter.requires_grad_(True)
+    cross_view_modules = attach_cross_view_adapters(
+        model,
+        placement=cross_view_placement,
+        adapter_dim=cross_view_adapter_dim,
+        fusion_type=cross_view_fusion_type,
+    )
+    model._cross_view_parameters = sum(
+        parameter.numel() for module in cross_view_modules
+        for parameter in module.parameters() if parameter.requires_grad
+    )
     return model
 
 
@@ -153,7 +211,7 @@ def gaze_loss(prediction, target, valid):
 
 class EVESequence(Dataset):
     """Paired webcam eye videos and EVE normalised head/gaze annotations."""
-    def __init__(self, folder, length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None):
+    def __init__(self, folder, length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False):
         self.folder=Path(folder)
         if length < 1 or stride < 1:
             raise ValueError('length and stride must be positive')
@@ -161,6 +219,7 @@ class EVESequence(Dataset):
             raise ValueError('max_gap_periods must be at least one')
         self.length=length
         self.include_faces=include_faces
+        self.perspective_normalization=bool(perspective_normalization)
         if image_source not in ('eve_eyes','mediapipe_raw'):
             raise ValueError("image_source must be 'eve_eyes' or 'mediapipe_raw'")
         if image_source=='mediapipe_raw' and eye_extractor is None:
@@ -180,6 +239,8 @@ class EVESequence(Dataset):
         for camera in ('webcam_l','webcam_r'):
             values={}
             with h5py.File(self.folder / f'{camera}.h5','r') as h:
+                if 'camera_matrix' in h:
+                    values['K']=h['camera_matrix'][()].astype(np.float64)
                 for eye in ('left','right'):
                     for suffix in ('h','g_tobii','R'):
                         key=f'{eye}_{suffix}'
@@ -279,7 +340,7 @@ class EVESequence(Dataset):
         self.mediapipe_frame_misses = int(state["mediapipe_frame_misses"])
 
     def __getitem__(self,index):
-        images=[]; faces=[]; angles=[]; targets=[]; valid=[]; masks=[]
+        images=[]; faces=[]; angles=[]; targets=[]; valid=[]; masks=[]; norm_rotations=[]
         video_paths=([self._raw_video_path(i) for i in range(2)] if self.image_source=='mediapipe_raw'
                      else [camera['video'] for camera in self.cameras])
         caps=[cv2.VideoCapture(str(path)) for path in video_paths]
@@ -288,18 +349,21 @@ class EVESequence(Dataset):
             if not all(c.isOpened() for c in caps+face_caps):
                 raise ValueError('cannot open the configured EVE raw, eye, or face video')
             for pair in self.windows[index]:
-                frame_images=[]; frame_faces=[]; frame_head=[]; frame_target=[]; frame_valid=[]; frame_masks=[]
+                frame_images=[]; frame_faces=[]; frame_head=[]; frame_target=[]; frame_valid=[]; frame_masks=[]; frame_rotations=[]
                 for camera_index,(camera,cap,frame_id) in enumerate(zip(self.cameras,caps,pair)):
                     cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)
                     ok,frame=cap.read()
                     if not ok: raise ValueError(f'cannot read frame {frame_id}')
                     camera_frame_valid=True
+                    eye_r_norms=[np.eye(3,dtype=np.float32),np.eye(3,dtype=np.float32)]
                     if self.image_source=='mediapipe_raw':
                         self.mediapipe_frame_attempts+=1
                         try:
                             view=self.eye_extractor(frame)
                             if view['head_angles_rad'] is None:
                                 raise FaceFrameUnavailableError('MediaPipe did not return head pose')
+                            if self.perspective_normalization and view.get('head_rotation_cv') is None:
+                                raise FaceFrameUnavailableError('MediaPipe did not return rotation matrix for perspective normalization')
                         except FaceFrameUnavailableError:
                             self.mediapipe_frame_misses+=1
                             camera_frame_valid=False
@@ -313,10 +377,26 @@ class EVESequence(Dataset):
                             if self.include_faces:
                                 frame_faces.append(np.zeros((crop_height,crop_width,3),dtype=np.uint8))
                         else:
-                            frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
+                            if self.perspective_normalization:
+                                rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+                                persp=normalize_frame_perspective(
+                                    rgb,
+                                    view['landmarks_px'],
+                                    view['head_rotation_cv'],
+                                    camera_K=camera.get('K'),
+                                    output_size=tuple(self.eye_extractor.size),
+                                    include_face=self.include_faces,
+                                )
+                                frame_images.extend([persp['patches_rgb'][e] for e in range(2)])
+                                frame_head.extend([persp['head_angles_norm'][e] for e in range(2)])
+                                eye_r_norms=[persp['R_norm'][e].astype(np.float32) for e in range(2)]
+                                if self.include_faces:
+                                    frame_faces.append(persp['face_rgb'])
+                            else:
+                                frame_images.extend([view['patches'][e,:,:,:3] for e in range(2)])
+                                frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
+                                if self.include_faces: frame_faces.append(view['face_patch'])
                             frame_masks.extend([view['masks'][e] for e in range(2)])
-                            frame_head.extend([view['head_angles_rad'],view['head_angles_rad']])
-                            if self.include_faces: frame_faces.append(view['face_patch'])
                     else:
                         frame=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
                         frame=cv2.resize(frame,(256,128),interpolation=cv2.INTER_LINEAR)
@@ -329,20 +409,23 @@ class EVESequence(Dataset):
                         for eye,patch in (('left',frame[:,128:]),('right',frame[:,:128])):
                             frame_images.append(patch)
                             frame_head.append(camera[f'{eye}_h'][frame_id])
-                    for eye in ('left','right'):
+                    for eye_idx,eye in enumerate(('left','right')):
                         gaze_valid=bool(camera[f'{eye}_g_tobii_valid'][frame_id])
                         if self.image_source=='mediapipe_raw':
                             gaze_valid=gaze_valid and camera_frame_valid and bool(camera[f'{eye}_R_valid'][frame_id])
                             if gaze_valid:
                                 gaze_target=eve_normalized_to_camera_model_target(
                                     camera[f'{eye}_g_tobii'][frame_id],camera[f'{eye}_R'][frame_id])
+                                if self.perspective_normalization:
+                                    gaze_target=rotate_pitchyaw(gaze_target,eye_r_norms[eye_idx])
                             else:
                                 gaze_target=np.full(2,np.nan,dtype=np.float32)
                         else:
                             gaze_target=camera[f'{eye}_g_tobii'][frame_id]
                         frame_target.append(gaze_target)
                         frame_valid.append(gaze_valid)
-                images.append(frame_images);faces.append(frame_faces);angles.append(frame_head);targets.append(frame_target);valid.append(frame_valid);masks.append(frame_masks)
+                        frame_rotations.append(eye_r_norms[eye_idx])
+                images.append(frame_images);faces.append(frame_faces);angles.append(frame_head);targets.append(frame_target);valid.append(frame_valid);masks.append(frame_masks);norm_rotations.append(frame_rotations)
         finally:
             for cap in caps+face_caps: cap.release()
         images=np.asarray(images,dtype=np.uint8)
@@ -366,15 +449,18 @@ class EVESequence(Dataset):
             result['faces']=torch.from_numpy(images[:,4:])
         if self.image_source=='mediapipe_raw':
             result['masks']=torch.from_numpy(np.asarray(masks,dtype=np.uint8))
+        if self.perspective_normalization:
+            result['norm_rotations']=torch.from_numpy(np.asarray(norm_rotations,dtype=np.float32))
         return result
 
 
-def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None):
+def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False):
     """Open a single recording or collect complete recordings under split subjects."""
     root=Path(root)
     arguments={'length':length,'stride':stride,'augmentation_configs':augmentation_configs,
                'max_augmentations':max_augmentations,'seed':seed,'include_faces':include_faces,'max_gap_periods':max_gap_periods,
-               'image_source':image_source,'eye_extractor':eye_extractor,'eve_zip':eve_zip,'raw_cache_dir':raw_cache_dir}
+               'image_source':image_source,'eye_extractor':eye_extractor,'eve_zip':eve_zip,'raw_cache_dir':raw_cache_dir,
+               'perspective_normalization':perspective_normalization}
     if (root/'webcam_l.h5').is_file():
         if split=='train' and root.parent.name.startswith(('val','test')):
             raise ValueError('refusing to use a validation or test subject for training')

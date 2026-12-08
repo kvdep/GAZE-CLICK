@@ -1,320 +1,972 @@
-"""Shared training routine for the EVE notebook and command line."""
+"""Shared multisource compiled-dataset training routine for notebooks and CLI."""
 import argparse
 import csv
+from datetime import datetime
+import hashlib
 import itertools
+import json
 import math
 import os
 from pathlib import Path
+import random
+import subprocess
+import sys
+import time
 
 import numpy as np
+import pandas as pd
+import scipy.io
 import torch
 from torch.utils.data import DataLoader
 
-from .eve_video_training import make_eve_dataset, gaze_loss, load_pretrained_with_adapter, pitchyaw_to_vector
 from .augmentation_selection import load_preset
+from .eve_video_training import (
+    gaze_loss,
+    load_pretrained_with_adapter,
+    make_eve_dataset,
+    pitchyaw_to_vector,
+)
+from .multisource_video_data import (
+    PhotoGazeDataset,
+    SyntheticOwnVideoDataset,
+    deterministic_subject_splits,
+)
+from .perspective_normalization import estimate_camera_K
+from .training_checkpoint import (
+    StatefulRandomSampler,
+    TrainingCheckpointManager,
+    initialize_metrics_csv,
+)
 from .training_logging import log_event
+from .training_metrics import summarize_prediction_csv
+
+
+DEFAULT_SOURCE_MIX = {
+    "EVE": 0.375,
+    "SYNTHETIC_OWN_VIDEO": 0.375,
+    "SYNTHETIC_OWN_STILL": 0.10,
+    "MPIIFACEGAZE": 0.09,
+    "COLUMBIAGAZE": 0.06,
+}
+
+EXCLUDED_SOURCES = ("GAZE360", "RTGENE")
+
+
+def resolve_eve_zip_path(data_dir: Path | None = None) -> Path:
+    """Prefer directly attached USB/SATA SSD on I:\\ and fall back to network share if needed."""
+    candidates = [
+        Path("I:/Саша/ВКР/eve_dataset.zip"),
+        Path("//192.168.1.23/ExternalSSD/Саша/ВКР/eve_dataset.zip"),
+    ]
+    if data_dir is not None:
+        candidates.append(Path(data_dir) / "eve_dataset.zip")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"EVE archive eve_dataset.zip not found in any expected location: {[str(c) for c in candidates]}"
+    )
 
 
 def train_epoch(model, loader, optimizer, device, epoch, output_csv, max_batches=None, accumulation_steps=1):
     if accumulation_steps < 1:
-        raise ValueError('accumulation_steps must be positive')
+        raise ValueError("accumulation_steps must be positive")
     model.train()
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     new_file = not output_csv.exists()
     count = 0
-    with output_csv.open('a', newline='', encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=['epoch','batch','source','loss','valid_labels','micro_batches','augmentation_seeds','augmentation_names','recordings'])
-        if new_file: writer.writeheader()
-        iterator=iter(loader)
-        index=0
-        while max_batches is None or index<max_batches:
-            group=list(itertools.islice(iterator,accumulation_steps))
+    with output_csv.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "epoch", "batch", "source", "loss", "valid_labels", "micro_batches",
+                "augmentation_seeds", "augmentation_names", "recordings",
+            ],
+        )
+        if new_file:
+            writer.writeheader()
+        iterator = iter(loader)
+        index = 0
+        while max_batches is None or index < max_batches:
+            group = list(itertools.islice(iterator, accumulation_steps))
             if not group:
                 break
-            batch=group[0]
-            valid_counts=[]
+            batch = group[0]
+            valid_counts = []
             for item in group:
-                target=item['targets']
-                mask=item['valid'].bool() & torch.isfinite(target).all(dim=-1)
+                target = item["targets"]
+                mask = item["valid"].bool() & torch.isfinite(target).all(dim=-1)
                 valid_counts.append(int(mask.sum().item()))
-            total_valid=sum(valid_counts)
-            if total_valid==0:
-                raise ValueError('gradient-accumulation group has no valid gaze labels')
+            total_valid = sum(valid_counts)
+            if total_valid == 0:
+                raise ValueError("gradient-accumulation group has no valid gaze labels")
             optimizer.zero_grad(set_to_none=True)
-            weighted_loss=0.0
-            for item,valid_count in zip(group,valid_counts):
-                if valid_count==0:
+            weighted_loss = 0.0
+            for item, valid_count in zip(group, valid_counts):
+                if valid_count == 0:
                     continue
-                images=item['images'].to(device)
-                head=item['head_angles'].to(device)
-                targets=item['targets'].to(device)
-                valid=item['valid'].to(device)
-                faces=item['faces'].to(device) if 'faces' in item else None
-                prediction=model(images,head,faces) if faces is not None else model(images,head)
-                if not torch.isfinite(prediction).all(): raise ValueError('non-finite prediction')
-                loss=gaze_loss(prediction,targets,valid)
-                if not torch.isfinite(loss): raise ValueError('non-finite loss')
-                (loss*(valid_count/total_valid)).backward()
-                weighted_loss+=float(loss.detach().item())*(valid_count/total_valid)
+                images = item["images"].to(device)
+                head = item["head_angles"].to(device)
+                targets = item["targets"].to(device)
+                valid = item["valid"].to(device)
+                faces = item["faces"].to(device) if "faces" in item else None
+                prediction = model(images, head, faces) if faces is not None else model(images, head)
+                if not torch.isfinite(prediction).all():
+                    raise ValueError("non-finite prediction")
+                loss = gaze_loss(prediction, targets, valid)
+                if not torch.isfinite(loss):
+                    raise ValueError("non-finite loss")
+                (loss * (valid_count / total_valid)).backward()
+                weighted_loss += float(loss.detach().item()) * (valid_count / total_valid)
             optimizer.step()
-            writer.writerow({'epoch':epoch,'batch':index,'source':batch.get('source','EVE'),
-                             'loss':weighted_loss,'valid_labels':total_valid,'micro_batches':len(group),
-                             'augmentation_seeds':batch.get('augmentation_seed',[]),
-                             'augmentation_names':batch.get('augmentation_names',[]),
-                             'recordings':batch.get('recording',[])})
+            writer.writerow({
+                "epoch": epoch, "batch": index, "source": batch.get("source", "EVE"),
+                "loss": weighted_loss, "valid_labels": total_valid, "micro_batches": len(group),
+                "augmentation_seeds": batch.get("augmentation_seed", []),
+                "augmentation_names": batch.get("augmentation_names", []),
+                "recordings": batch.get("recording", []),
+            })
             f.flush()
-            log_event(output_csv.parent,'train_eve_peft',f'epoch={epoch} batch={index} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
+            log_event(
+                output_csv.parent,
+                "train_eve_peft",
+                f"epoch={epoch} batch={index} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}",
+            )
             count += 1
-            index+=1
+            index += 1
     return count
 
 
 def build_source_schedule(source_mix, steps, seed=42):
     """Return a deterministic shuffled source schedule and exact integer quotas."""
     if not source_mix:
-        raise ValueError('source_mix must be non-empty')
+        raise ValueError("source_mix must be non-empty")
     if steps < 1:
-        raise ValueError('steps must be positive')
-    source_names=list(source_mix)
-    weights=torch.tensor([float(source_mix[name]) for name in source_names],dtype=torch.float64)
-    if not torch.isfinite(weights).all() or (weights<=0).any():
-        raise ValueError('source_mix weights must be finite and positive')
-    weights=weights/weights.sum()
-    raw=weights*steps
-    quotas=torch.floor(raw).to(torch.int64)
-    remainder=steps-int(quotas.sum())
+        raise ValueError("steps must be positive")
+    source_names = list(source_mix)
+    weights = torch.tensor([float(source_mix[name]) for name in source_names], dtype=torch.float64)
+    if not torch.isfinite(weights).all() or (weights <= 0).any():
+        raise ValueError("source_mix weights must be finite and positive")
+    weights = weights / weights.sum()
+    raw = weights * steps
+    quotas = torch.floor(raw).to(torch.int64)
+    remainder = steps - int(quotas.sum())
     if remainder:
-        priority=torch.argsort(raw-quotas.to(torch.float64),descending=True)
-        quotas[priority[:remainder]]+=1
-    schedule=[name for name,quota in zip(source_names,quotas.tolist()) for _ in range(quota)]
+        priority = torch.argsort(raw - quotas.to(torch.float64), descending=True)
+        quotas[priority[:remainder]] += 1
+    schedule = [name for name, quota in zip(source_names, quotas.tolist()) for _ in range(quota)]
     np.random.default_rng(seed).shuffle(schedule)
-    return schedule,{name:schedule.count(name) for name in source_names}
+    return schedule, {name: schedule.count(name) for name in source_names}
 
 
-def train_mixed_epoch(model, loaders, optimizer, device, epoch, output_csv,
-                      source_mix, steps, accumulation_steps=1, seed=42, use_faces=False,
-                      start_update_index=0, global_step_start=0, checkpoint_callback=None):
+def train_mixed_epoch(
+    model,
+    loaders,
+    optimizer,
+    device,
+    epoch,
+    output_csv,
+    source_mix,
+    steps,
+    accumulation_steps=1,
+    seed=42,
+    use_faces=False,
+    start_update_index=0,
+    global_step_start=0,
+    checkpoint_callback=None,
+):
     """Train one optimizer epoch from separate source loaders with exact source quotas."""
     if not loaders or set(loaders) != set(source_mix):
-        raise ValueError('loaders and source_mix must contain the same non-empty source names')
+        raise ValueError("loaders and source_mix must contain the same non-empty source names")
     if accumulation_steps < 1:
-        raise ValueError('accumulation_steps must be positive')
-    schedule,source_updates=build_source_schedule(source_mix,steps,seed+epoch)
+        raise ValueError("accumulation_steps must be positive")
+    schedule, source_updates = build_source_schedule(source_mix, steps, seed + epoch)
     if not 0 <= start_update_index <= len(schedule):
-        raise ValueError('start_update_index is outside the source schedule')
+        raise ValueError("start_update_index is outside the source schedule")
     if start_update_index == 0:
         for loader in loaders.values():
-            if hasattr(loader.sampler,'set_epoch'):
+            if hasattr(loader.sampler, "set_epoch"):
                 loader.sampler.set_epoch(epoch)
-    iterators={name:iter(loader) for name,loader in loaders.items()}
+    iterators = {name: iter(loader) for name, loader in loaders.items()}
 
     model.train()
-    output_csv=Path(output_csv)
-    output_csv.parent.mkdir(parents=True,exist_ok=True)
-    new_file=not output_csv.exists()
-    count=0
-    global_step=int(global_step_start)
-    with output_csv.open('a',newline='',encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=['epoch','batch','source','loss','valid_labels','micro_batches','augmentation_seeds','augmentation_names','recordings'])
-        if new_file: writer.writeheader()
-        for update_index in range(start_update_index,len(schedule)):
-            source=schedule[update_index]
-            group=[]
+    output_csv = Path(output_csv)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not output_csv.exists()
+    count = 0
+    global_step = int(global_step_start)
+    with output_csv.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "epoch", "batch", "source", "loss", "valid_labels", "micro_batches",
+                "augmentation_seeds", "augmentation_names", "recordings",
+            ],
+        )
+        if new_file:
+            writer.writeheader()
+        for update_index in range(start_update_index, len(schedule)):
+            step_t0 = time.perf_counter()
+            source = schedule[update_index]
+            group = []
             for _ in range(accumulation_steps):
                 try:
-                    batch=next(iterators[source])
+                    batch = next(iterators[source])
                 except StopIteration:
-                    iterators[source]=iter(loaders[source])
+                    iterators[source] = iter(loaders[source])
                     try:
-                        batch=next(iterators[source])
+                        batch = next(iterators[source])
                     except StopIteration as exc:
-                        raise ValueError(f'{source} loader is empty') from exc
+                        raise ValueError(f"{source} loader is empty") from exc
                 group.append(batch)
-            valid_counts=[]
+            valid_counts = []
             for batch in group:
-                target=batch['targets']
-                valid=batch['valid'].bool() & torch.isfinite(target).all(dim=-1)
+                target = batch["targets"]
+                valid = batch["valid"].bool() & torch.isfinite(target).all(dim=-1)
                 valid_counts.append(int(valid.sum().item()))
-            total_valid=sum(valid_counts)
-            if total_valid==0:
-                raise ValueError(f'{source} accumulation group has no valid gaze labels')
+            total_valid = sum(valid_counts)
+            if total_valid == 0:
+                raise ValueError(f"{source} accumulation group has no valid gaze labels")
 
             optimizer.zero_grad(set_to_none=True)
-            weighted_loss=0.0
-            for batch,valid_count in zip(group,valid_counts):
-                if valid_count==0:
+            weighted_loss = 0.0
+            for batch, valid_count in zip(group, valid_counts):
+                if valid_count == 0:
                     continue
-                images=batch['images'].to(device)
-                head=batch['head_angles'].to(device)
-                targets=batch['targets'].to(device)
-                valid=batch['valid'].to(device)
-                faces=batch['faces'].to(device) if use_faces else None
+                images = batch["images"].to(device)
+                head = batch["head_angles"].to(device)
+                targets = batch["targets"].to(device)
+                valid = batch["valid"].to(device)
+                faces = batch["faces"].to(device) if use_faces else None
                 if use_faces and faces is None:
-                    raise ValueError(f'{source} batch lacks face crops required by this model')
-                prediction=model(images,head,faces) if use_faces else model(images,head)
+                    raise ValueError(f"{source} batch lacks face crops required by this model")
+                prediction = model(images, head, faces) if use_faces else model(images, head)
                 if not torch.isfinite(prediction).all():
-                    raise ValueError(f'{source} model output contains non-finite values')
-                loss=gaze_loss(prediction,targets,valid)
+                    raise ValueError(f"{source} model output contains non-finite values")
+                loss = gaze_loss(prediction, targets, valid)
                 if not torch.isfinite(loss):
-                    raise ValueError(f'{source} loss contains non-finite values')
-                fraction=valid_count/total_valid
-                (loss*fraction).backward()
-                weighted_loss+=float(loss.detach().item())*fraction
+                    raise ValueError(f"{source} loss contains non-finite values")
+                fraction = valid_count / total_valid
+                (loss * fraction).backward()
+                weighted_loss += float(loss.detach().item()) * fraction
             optimizer.step()
+            step_dt = time.perf_counter() - step_t0
             writer.writerow({
-                'epoch':epoch,'batch':update_index,'source':source,'loss':weighted_loss,
-                'valid_labels':total_valid,'micro_batches':len(group),
-                'augmentation_seeds':repr([batch.get('augmentation_seed') for batch in group]),
-                'augmentation_names':repr([batch.get('augmentation_names') for batch in group]),
-                'recordings':repr([batch.get('recording') for batch in group]),
+                "epoch": epoch,
+                "batch": update_index,
+                "source": source,
+                "loss": weighted_loss,
+                "valid_labels": total_valid,
+                "micro_batches": len(group),
+                "augmentation_seeds": repr([batch.get("augmentation_seed") for batch in group]),
+                "augmentation_names": repr([batch.get("augmentation_names") for batch in group]),
+                "recordings": repr([batch.get("recording") for batch in group]),
             })
             f.flush()
-            log_event(output_csv.parent,'train_multisource',
-                      f'epoch={epoch} batch={update_index} source={source} loss={weighted_loss} valid_labels={total_valid} micro_batches={len(group)}')
-            face_miss_recordings=[]
+            log_event(
+                output_csv.parent,
+                "train_multisource",
+                f"epoch={epoch} batch={update_index} step={global_step + 1} source={source} "
+                f"loss={weighted_loss:.6f} valid_labels={total_valid} micro_batches={len(group)} dt_s={step_dt:.2f}",
+            )
+            face_miss_recordings = []
             for batch in group:
-                face_flags=batch.get('face_detection_valid')
+                face_flags = batch.get("face_detection_valid")
                 if face_flags is None:
                     continue
-                flags=torch.as_tensor(face_flags).bool().reshape(-1).tolist()
-                recordings=batch.get('recording')
-                if isinstance(recordings,str):
-                    recordings=[recordings]
+                flags = torch.as_tensor(face_flags).bool().reshape(-1).tolist()
+                recordings = batch.get("recording")
+                if isinstance(recordings, str):
+                    recordings = [recordings]
                 face_miss_recordings.extend(
-                    str(recording) for recording, detected in zip(recordings,flags) if not detected
+                    str(recording) for recording, detected in zip(recordings, flags) if not detected
                 )
             if face_miss_recordings:
-                log_event(output_csv.parent,'train_multisource',
-                          f'epoch={epoch} batch={update_index} MediaPipe_face_miss_recordings={face_miss_recordings!r}')
-            count+=1
-            global_step+=1
+                log_event(
+                    output_csv.parent,
+                    "train_multisource",
+                    f"epoch={epoch} batch={update_index} MediaPipe_face_miss_recordings={face_miss_recordings!r}",
+                )
+            count += 1
+            global_step += 1
             if checkpoint_callback is not None:
                 os.fsync(f.fileno())
                 checkpoint_callback({
-                    'epoch':epoch,
-                    'next_update_index':update_index+1,
-                    'global_step':global_step,
-                    'last_source':source,
-                    'last_loss':weighted_loss,
-                    'metrics_offset':f.tell(),
+                    "epoch": epoch,
+                    "next_update_index": update_index + 1,
+                    "global_step": global_step,
+                    "last_source": source,
+                    "last_loss": weighted_loss,
+                    "metrics_offset": f.tell(),
                 })
-    return {'optimizer_steps':count,'source_updates':source_updates}
+    return {"optimizer_steps": count, "source_updates": source_updates}
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, output_csv, max_batches=None, use_faces=False):
+def evaluate(model, loader, device, output_csv, max_batches=None, use_faces=False, evaluated_indices=None):
     """Record each valid prediction and its angular error on held-out participants."""
     model.eval()
-    output_csv=Path(output_csv)
-    output_csv.parent.mkdir(parents=True,exist_ok=True)
-    if output_csv.exists(): raise FileExistsError(output_csv)
-    count=0
-    with output_csv.open('x',encoding='utf-8',newline='') as f:
-        writer=csv.DictWriter(f,fieldnames=['recording','frame_left','frame_right','timestamp_left','timestamp_right',
-                                           'stream','target_pitch','target_yaw','prediction_pitch','prediction_yaw','error_deg'])
+    output_csv = Path(output_csv)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    if output_csv.exists():
+        raise FileExistsError(output_csv)
+    count = 0
+    dataset_offset = 0
+    with output_csv.open("x", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "recording", "frame_left", "frame_right", "timestamp_left", "timestamp_right",
+                "stream", "target_pitch", "target_yaw", "prediction_pitch", "prediction_yaw", "error_deg",
+            ],
+        )
         writer.writeheader()
-        for batch_index,batch in enumerate(loader):
-            if max_batches is not None and batch_index>=max_batches:break
-            images=batch['images'].to(device)
-            head=batch['head_angles'].to(device)
-            targets=batch['targets'].to(device)
-            faces=batch['faces'].to(device) if use_faces else None
+        for batch_index, batch in enumerate(loader):
+            if max_batches is not None and batch_index >= max_batches:
+                break
+            batch_size = int(batch["images"].shape[0])
+            images = batch["images"].to(device)
+            head = batch["head_angles"].to(device)
+            targets = batch["targets"].to(device)
+            faces = batch["faces"].to(device) if use_faces else None
             if use_faces and faces is None:
-                raise ValueError('validation batch lacks face crops required by this model')
-            prediction=model(images,head,faces) if use_faces else model(images,head)
-            valid=batch['valid'].to(device) & torch.isfinite(targets).all(dim=-1)
-            pv=pitchyaw_to_vector(prediction)
-            tv=pitchyaw_to_vector(targets)
-            errors=torch.acos((pv*tv).sum(dim=-1).clamp(-1,1))*(180/math.pi)
-            for b,t,s in valid.nonzero(as_tuple=False).tolist():
-                writer.writerow({'recording':batch['recording'][b],
-                                 'frame_left':batch['frame_pairs'][b,t,0].item(),'frame_right':batch['frame_pairs'][b,t,1].item(),
-                                 'timestamp_left':batch['timestamps'][b,t,0].item(),'timestamp_right':batch['timestamps'][b,t,1].item(),
-                                 'stream':s,'target_pitch':targets[b,t,s,0].item(),'target_yaw':targets[b,t,s,1].item(),
-                                 'prediction_pitch':prediction[b,t,s,0].item(),'prediction_yaw':prediction[b,t,s,1].item(),
-                                 'error_deg':errors[b,t,s].item()})
-                count+=1
+                raise ValueError("validation batch lacks face crops required by this model")
+            prediction = model(images, head, faces) if use_faces else model(images, head)
+            valid = batch["valid"].to(device) & torch.isfinite(targets).all(dim=-1)
+            pv = pitchyaw_to_vector(prediction)
+            tv = pitchyaw_to_vector(targets)
+            errors = torch.acos((pv * tv).sum(dim=-1).clamp(-1, 1)) * (180 / math.pi)
+            for b, t, s in valid.nonzero(as_tuple=False).tolist():
+                writer.writerow({
+                    "recording": batch["recording"][b],
+                    "frame_left": batch["frame_pairs"][b, t, 0].item(),
+                    "frame_right": batch["frame_pairs"][b, t, 1].item(),
+                    "timestamp_left": batch["timestamps"][b, t, 0].item(),
+                    "timestamp_right": batch["timestamps"][b, t, 1].item(),
+                    "stream": s,
+                    "target_pitch": targets[b, t, s, 0].item(),
+                    "target_yaw": targets[b, t, s, 1].item(),
+                    "prediction_pitch": prediction[b, t, s, 0].item(),
+                    "prediction_yaw": prediction[b, t, s, 1].item(),
+                    "error_deg": errors[b, t, s].item(),
+                })
+                count += 1
+            if evaluated_indices is not None:
+                evaluated_indices.extend(range(dataset_offset, dataset_offset + batch_size))
+            dataset_offset += batch_size
         f.flush()
-    log_event(output_csv.parent,'evaluate_eve_peft',f'valid_predictions={count}')
+    log_event(output_csv.parent, "evaluate_multisource", f"csv={output_csv.name} valid_predictions={count}")
     return count
 
 
 def restore_checkpoint(model, optimizer, path, architecture, rank):
-    checkpoint=torch.load(Path(path),map_location='cpu',weights_only=True)
-    if checkpoint.get('architecture')!=architecture or checkpoint.get('rank')!=rank:
-        raise ValueError('checkpoint architecture or adapter rank does not match current model')
-    model.load_state_dict(checkpoint['model'],strict=True)
-    optimizer.load_state_dict(checkpoint['optimizer'])
+    checkpoint = torch.load(Path(path), map_location="cpu", weights_only=True)
+    if checkpoint.get("architecture") != architecture or checkpoint.get("rank") != rank:
+        raise ValueError("checkpoint architecture or adapter rank does not match current model")
+    model.load_state_dict(checkpoint["model"], strict=True)
+    optimizer.load_state_dict(checkpoint["optimizer"])
     return checkpoint
 
 
+def _set_epoch_recursive(dataset, epoch: int) -> None:
+    if hasattr(dataset, "set_epoch"):
+        dataset.set_epoch(epoch)
+    elif hasattr(dataset, "datasets"):
+        for child in dataset.datasets:
+            _set_epoch_recursive(child, epoch)
+
+
+def build_compiled_datasets(
+    *,
+    project_root: Path,
+    extractor,
+    augmentation_configs,
+    augmentation_limit: int,
+    window_length: int = 32,
+    window_stride: int = 16,
+    synth_frame_step: int = 2,
+    seed: int = 42,
+    perspective_normalization: bool = True,
+    eve_zip: Path | None = None,
+):
+    """Construct all 5 active compiled datasets (EVE, SYNTHETIC_OWN video+still, MPIIFaceGaze, ColumbiaGaze)."""
+    from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
+
+    data_root = project_root / "DATA"
+    eve_root = data_root / "EVE_NORMALIZED_STEREO"
+    synth_root = data_root / "SYNTHETIC_OWN"
+    synth_video_root = synth_root / "test_render_calibrated" / "multicam"
+    eve_archive = eve_zip if eve_zip is not None else resolve_eve_zip_path(data_root)
+    eve_raw_cache = Path("D:/Programs/AGENTIC/scratch/eve_raw_training_cache")
+
+    mpii_cam_k = {
+        mat_path.parents[1].name: np.asarray(scipy.io.loadmat(mat_path)["cameraMatrix"], dtype=np.float64)
+        for mat_path in sorted((data_root / "mpiifacegaze").glob("*/Calibration/Camera.mat"))
+    }
+
+    def resolve_mpii_k(row, width, height):
+        return mpii_cam_k.get(str(row["subject"]), estimate_camera_K(width, height))
+
+    def resolve_estimated_k(row, width, height):
+        return estimate_camera_K(width, height)
+
+    photo_specs = {
+        "MPIIFACEGAZE": {
+            "metadata": data_root / "mpiifacegaze/processed/mpiifacegaze_full.parquet",
+            "image_root": data_root / "mpiifacegaze",
+            "image_column": "image_path",
+            "subject_column": "subject",
+            "subject_path_column": "subject",
+            "pitch_column": "gaze_pitch_rad",
+            "yaw_column": "gaze_yaw_rad",
+            "pitch_sign": 1.0,
+            "camera_K_resolver": resolve_mpii_k,
+        },
+        "COLUMBIAGAZE": {
+            "metadata": data_root / "columbia_gaze/processed/columbia_gaze_full.parquet",
+            "image_root": data_root / "columbia_gaze",
+            "image_column": "rel_path",
+            "subject_column": "subject_code",
+            "subject_path_column": None,
+            "pitch_column": "gaze_pitch_rad",
+            "yaw_column": "gaze_yaw_rad",
+            "pitch_sign": -1.0,
+            "camera_K_resolver": resolve_estimated_k,
+        },
+    }
+
+    photo_datasets = {"train": {}, "val": {}}
+    for name, spec in photo_specs.items():
+        frame = pd.read_parquet(spec["metadata"])
+        subjects = sorted(frame[spec["subject_column"]].astype(str).unique().tolist())
+        split_map = deterministic_subject_splits(subjects, seed=seed, train_fraction=0.8, validation_fraction=0.1)
+        for split in ("train", "val"):
+            chosen_ids = split_map[split]
+            subset = frame[frame[spec["subject_column"]].astype(str).isin(chosen_ids)].copy()
+            photo_datasets[split][name] = PhotoGazeDataset(
+                name=name,
+                metadata_path=subset,
+                image_root=spec["image_root"],
+                image_path_column=spec["image_column"],
+                subject_column=spec["subject_column"],
+                subject_path_column=spec["subject_path_column"],
+                pitch_column=spec["pitch_column"],
+                yaw_column=spec["yaw_column"],
+                pitch_sign=spec["pitch_sign"],
+                extractor=extractor,
+                split=split,
+                seed=seed,
+                subject_split={split: chosen_ids},
+                augmentation_configs=augmentation_configs if split == "train" else None,
+                max_augmentations=augmentation_limit if split == "train" else 2,
+                perspective_normalization=perspective_normalization,
+                camera_K_resolver=spec["camera_K_resolver"],
+            )
+
+    static_train_meta = pd.read_parquet(synth_root / "dataset_summary/train_split.parquet")
+    static_subjects = sorted(static_train_meta["subject_id"].astype(str).unique().tolist())
+    synthetic_still_train = PhotoGazeDataset(
+        name="SYNTHETIC_OWN_STILL",
+        metadata_path=static_train_meta,
+        image_root=synth_root,
+        image_path_column="image_path",
+        subject_column="subject_id",
+        pitch_column="gaze_pitch_rad",
+        yaw_column="gaze_yaw_rad",
+        extractor=extractor,
+        split="train",
+        seed=seed,
+        subject_split={"train": static_subjects},
+        augmentation_configs=augmentation_configs,
+        max_augmentations=augmentation_limit,
+        perspective_normalization=perspective_normalization,
+        camera_K=SYNTH_CAMERA_K,
+    )
+
+    left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])
+    all_synth_subjects = sorted(left_meta["subject"].astype(str).unique().tolist())
+    other_subjects = [x for x in all_synth_subjects if x.casefold() != "vivian"]
+    np.random.default_rng(seed).shuffle(other_subjects)
+    synth_splits = {
+        "train": sorted(["vivian"] + other_subjects[:5]),
+        "val": sorted(other_subjects[5:6]),
+        "test": sorted(other_subjects[6:]),
+    }
+    synthetic_video_datasets = {
+        split: SyntheticOwnVideoDataset(
+            root=synth_video_root,
+            extractor=extractor,
+            split=split,
+            subjects=subjects,
+            length=window_length,
+            stride=window_stride,
+            frame_step=synth_frame_step,
+            seed=seed,
+            augmentation_configs=augmentation_configs if split == "train" else None,
+            max_augmentations=augmentation_limit,
+            include_faces=True,
+            perspective_normalization=perspective_normalization,
+            camera_K=SYNTH_CAMERA_K,
+        )
+        for split, subjects in synth_splits.items()
+    }
+
+    eve_common = {
+        "root": eve_root,
+        "length": window_length,
+        "stride": window_stride,
+        "include_faces": True,
+        "max_gap_periods": 2.5,
+        "image_source": "mediapipe_raw",
+        "eye_extractor": extractor,
+        "eve_zip": eve_archive,
+        "raw_cache_dir": eve_raw_cache,
+        "perspective_normalization": perspective_normalization,
+    }
+    eve_datasets = {
+        "train": make_eve_dataset(
+            **eve_common,
+            split="train",
+            augmentation_configs=augmentation_configs,
+            max_augmentations=augmentation_limit,
+            seed=seed,
+        ),
+        "val": make_eve_dataset(
+            **eve_common,
+            split="val",
+            augmentation_configs=None,
+            seed=seed,
+        ),
+    }
+
+    train_datasets = {
+        "EVE": eve_datasets["train"],
+        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["train"],
+        "SYNTHETIC_OWN_STILL": synthetic_still_train,
+        **photo_datasets["train"],
+    }
+    validation_datasets = {
+        "EVE": eve_datasets["val"],
+        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["val"],
+        **photo_datasets["val"],
+    }
+    test_datasets = {
+        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["test"],
+    }
+    return train_datasets, validation_datasets, test_datasets, synth_video_root
+
+
+def _measure_forward_speed(model, sample, device, *, use_faces: bool, model_name: str, tier: int, window_length: int) -> pd.DataFrame:
+    images = sample["images"].unsqueeze(0).to(device)
+    head = sample["head_angles"].unsqueeze(0).to(device)
+    faces = sample["faces"].unsqueeze(0).to(device) if use_faces else None
+    model.eval()
+    for _ in range(3):
+        with torch.inference_mode():
+            _ = model(images, head, faces) if use_faces else model(images, head)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    times_ms = []
+    for _ in range(10):
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            _ = model(images, head, faces) if use_faces else model(images, head)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    return pd.DataFrame([{
+        "architecture": model_name,
+        "tier": tier,
+        "T": window_length,
+        "streams": 4,
+        "mean_ms_per_32_frame_window": float(np.mean(times_ms)),
+        "p50_ms": float(np.percentile(times_ms, 50)),
+        "p95_ms": float(np.percentile(times_ms, 95)),
+        "windows_per_second": float(1000.0 / np.mean(times_ms)),
+        "peak_gpu_memory_bytes": int(torch.cuda.max_memory_allocated()) if device.type == "cuda" else 0,
+    }])
+
+
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--folder',required=True)
-    parser.add_argument('--weights',required=True)
-    parser.add_argument('--output',required=True)
-    parser.add_argument('--length',type=int,default=4)
-    parser.add_argument('--stride',type=int,default=4)
-    parser.add_argument('--max-gap-periods',type=float,default=2.5)
-    parser.add_argument('--epochs',type=int,default=1)
-    parser.add_argument('--batch-size',type=int,default=1)
-    parser.add_argument('--max-batches',type=int,default=None)
-    parser.add_argument('--lr',type=float,default=1e-4)
-    parser.add_argument('--rank',type=int,default=8)
-    parser.add_argument('--seed',type=int,default=42)
-    parser.add_argument('--model',choices=('eyenet','stgaze'),default='eyenet')
-    parser.add_argument('--augmentation-preset',default=str(Path(__file__).with_name('augmentation_preset.json')))
-    parser.add_argument('--no-augmentations',action='store_true')
-    parser.add_argument('--validate',action='store_true')
-    parser.add_argument('--validation-max-batches',type=int,default=None)
-    parser.add_argument('--resume',default=None)
-    args=parser.parse_args()
-    if args.epochs<1: raise ValueError('epochs must be positive')
-    if args.validate and (Path(args.folder)/'webcam_l.h5').exists():
-        raise ValueError('validation requires the dataset root containing separate train and val subjects')
+    mvp_root = Path(__file__).resolve().parents[1]
+    project_root = mvp_root.parent
+    os.environ.setdefault("MPLCONFIGDIR", str(mvp_root / "models/matplotlib_cache"))
+    os.environ.setdefault("TORCH_HOME", str(mvp_root / "models/torch_cache"))
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(mvp_root / "models/ultralytics_config"))
+    os.environ.setdefault("XDG_CACHE_HOME", str(mvp_root / "models/cache"))
+
+    from .deduplicate_video_predictions import deduplicate_prediction_csv
+    from .google_sheets_sync import EXPECTED_PHOTO_PITCH_SIGNS, publish_metrics, write_evaluation_manifest
+    from .video_model_zoo import SUPPORTED_VIDEO_MODELS, build_video_gaze_model, model_requires_faces
+    from .vision import Eyes
+
+    parser = argparse.ArgumentParser(description="Compiled multisource video gaze trainer")
+    parser.add_argument("--model", choices=SUPPORTED_VIDEO_MODELS, default="EyeNet-GRU")
+    parser.add_argument("--tier", type=int, choices=(0, 1, 2), default=2)
+    parser.add_argument("--backbone", default="resnet18")
+    parser.add_argument("--weights", default=None)
+    parser.add_argument("--cross-view-placement", default="none")
+    parser.add_argument("--cross-view-adapter-dim", type=int, default=64)
+    parser.add_argument("--cross-view-fusion-type", choices=("mlp", "attention"), default="mlp")
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--steps", type=int, default=80)
+    parser.add_argument("--length", type=int, default=32)
+    parser.add_argument("--stride", type=int, default=16)
+    parser.add_argument("--synth-frame-step", type=int, default=2)
+    parser.add_argument("--micro-batch-size", type=int, default=8)
+    parser.add_argument("--grad-accumulation", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--rank", type=int, default=8)
+    parser.add_argument("--alpha", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--checkpoint-interval-seconds", type=float, default=900.0)
+    parser.add_argument("--validation-max-batches", type=int, default=50)
+    parser.add_argument("--run-dir", default=None)
+    parser.add_argument("--resume-run-dir", default=None)
+    parser.add_argument("--resume-checkpoint", default=None)
+    parser.add_argument("--eve-zip", default=None)
+    parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
+    parser.add_argument("--no-augmentations", action="store_true")
+    parser.add_argument("--no-perspective-normalization", action="store_true")
+    parser.add_argument("--publish-sheets", action="store_true")
+    parser.add_argument("--smoke", action="store_true", help="Run a 1-epoch 6-step smoke pipeline check")
+    args = parser.parse_args()
+
+    if args.smoke:
+        args.epochs = 1
+        args.steps = 6
+        args.validation_max_batches = 4
+    if args.epochs < 1 or args.steps < 1:
+        raise ValueError("epochs and steps must be positive")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    preset=None if args.no_augmentations else load_preset(args.augmentation_preset)
-    dataset=make_eve_dataset(args.folder,split='train',length=args.length,stride=args.stride,
-                        augmentation_configs=None if preset is None else preset['configs'],
-                        max_augmentations=0 if preset is None else preset['max_transforms'],
-                        include_faces=args.model=='stgaze',seed=args.seed,max_gap_periods=args.max_gap_periods)
-    val=make_eve_dataset(args.folder,split='val',length=args.length,stride=args.stride,
-                         include_faces=args.model=='stgaze',max_gap_periods=args.max_gap_periods) if args.validate else None
-    loader=DataLoader(dataset,batch_size=args.batch_size,shuffle=True,num_workers=0,
-                      generator=torch.Generator().manual_seed(args.seed))
-    if args.model=='stgaze':
-        from .st_gaze_training import load_st_gaze_with_adapter
-        model=load_st_gaze_with_adapter(args.weights,rank=args.rank).to(device)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(
+        args.resume_run_dir
+        or (Path(args.resume_checkpoint).parent if args.resume_checkpoint else None)
+        or args.run_dir
+        or (mvp_root / "experiments" / "video_training_runs" / f"{stamp}_{args.model.replace(' ', '_').replace('/', '_')}")
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_event(
+        run_dir,
+        "train_multisource",
+        f"startup model={args.model} tier={args.tier} backbone={args.backbone} cv={args.cross_view_placement} "
+        f"dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} epochs={args.epochs} steps={args.steps}",
+    )
+
+    perspective_norm = not args.no_perspective_normalization
+    preset = None if args.no_augmentations else load_preset(args.augmentation_preset)
+    augmentation_configs = None if preset is None else preset["configs"]
+    augmentation_limit = 0 if preset is None else int(preset["max_transforms"])
+    extractor = Eyes(project_root / "DATA" / "SYNTHETIC_OWN" / "models" / "face_landmarker.task", size=(128, 128), context_scale=1.2)
+
+    eve_zip_path = Path(args.eve_zip) if args.eve_zip else resolve_eve_zip_path(project_root / "DATA")
+    log_event(run_dir, "train_multisource", f"eve_zip={eve_zip_path} perspective_normalization={perspective_norm}")
+
+    train_datasets, validation_datasets, test_datasets, synth_video_root = build_compiled_datasets(
+        project_root=project_root,
+        extractor=extractor,
+        augmentation_configs=augmentation_configs,
+        augmentation_limit=augmentation_limit,
+        window_length=args.length,
+        window_stride=args.stride,
+        synth_frame_step=args.synth_frame_step,
+        seed=args.seed,
+        perspective_normalization=perspective_norm,
+        eve_zip=eve_zip_path,
+    )
+
+    use_faces = model_requires_faces(args.model)
+    model = build_video_gaze_model(
+        args.model,
+        args.tier,
+        weights=args.weights,
+        rank=args.rank,
+        alpha=args.alpha,
+        backbone_dir=mvp_root / "models/weights/backbones",
+        backbone_name=args.backbone,
+        cross_view_placement=args.cross_view_placement,
+        cross_view_adapter_dim=args.cross_view_adapter_dim,
+        cross_view_fusion_type=args.cross_view_fusion_type,
+        window_length=args.length,
+    ).to(device)
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+    log_event(
+        run_dir,
+        "train_multisource",
+        f"model_built total_params={total_params} trainable_params={trainable_params} use_faces={use_faces}",
+    )
+
+    speed_df = _measure_forward_speed(
+        model,
+        validation_datasets["SYNTHETIC_OWN_VIDEO"][0],
+        device,
+        use_faces=use_faces,
+        model_name=args.model,
+        tier=args.tier,
+        window_length=args.length,
+    )
+    speed_df.to_csv(run_dir / "model_forward_speed.csv", index=False, encoding="utf-8-sig")
+
+    train_loaders = {}
+    for idx, (name, ds) in enumerate(train_datasets.items()):
+        gen = torch.Generator().manual_seed(args.seed + idx)
+        train_loaders[name] = DataLoader(
+            ds,
+            batch_size=args.micro_batch_size,
+            sampler=StatefulRandomSampler(ds, seed=args.seed + idx, shuffle=True),
+            drop_last=True,
+            num_workers=0,
+            pin_memory=(device.type == "cuda"),
+            generator=gen,
+        )
+    validation_loaders = {
+        name: DataLoader(
+            ds,
+            batch_size=args.micro_batch_size,
+            shuffle=False,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=(device.type == "cuda"),
+        )
+        for name, ds in validation_datasets.items()
+    }
+    test_loaders = {
+        name: DataLoader(
+            ds,
+            batch_size=args.micro_batch_size,
+            shuffle=False,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=(device.type == "cuda"),
+        )
+        for name, ds in test_datasets.items()
+    }
+
+    _, source_updates = build_source_schedule(DEFAULT_SOURCE_MIX, args.steps, args.seed)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
+    weights_sha256 = None
+    if args.weights and Path(args.weights).is_file():
+        digest = hashlib.sha256()
+        with Path(args.weights).open("rb") as h:
+            for block in iter(lambda: h.read(1024 * 1024), b""):
+                digest.update(block)
+        weights_sha256 = digest.hexdigest()
+
+    training_config = {
+        "model": args.model,
+        "tier": args.tier,
+        "weights": str(args.weights) if args.weights else None,
+        "weights_sha256": weights_sha256,
+        "backbone": getattr(model, "_backbone_metadata", {}),
+        "selected_backbone": args.backbone,
+        "window_length": args.length,
+        "window_stride": args.stride,
+        "synthetic_frame_step": args.synth_frame_step,
+        "micro_batch_size": args.micro_batch_size,
+        "gradient_accumulation": args.grad_accumulation,
+        "effective_batch_size": args.micro_batch_size * args.grad_accumulation,
+        "train_steps_per_epoch": args.steps,
+        "epochs": args.epochs,
+        "learning_rate": args.lr,
+        "source_mix": DEFAULT_SOURCE_MIX,
+        "source_updates_per_epoch": source_updates,
+        "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
+        "lora_rank": args.rank,
+        "lora_alpha": args.alpha,
+        "cross_view_placement": args.cross_view_placement,
+        "cross_view_adapter_dim": args.cross_view_adapter_dim,
+        "cross_view_fusion_type": args.cross_view_fusion_type,
+        "augmentation_preset": None if args.no_augmentations else str(args.augmentation_preset),
+        "augmentation_limit": augmentation_limit,
+        "seed": args.seed,
+        "device": str(device),
+        "max_validation_batches_per_source": args.validation_max_batches,
+        "perspective_normalization": perspective_norm,
+        "excluded_sources": list(EXCLUDED_SOURCES),
+    }
+    (run_dir / "training_config.json").write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    metrics_path = initialize_metrics_csv(
+        run_dir / "train_metrics.csv",
+        [
+            "epoch", "batch", "source", "loss", "valid_labels", "micro_batches",
+            "augmentation_seeds", "augmentation_names", "recordings",
+        ],
+    )
+    mutable_keys = {"micro_batch_size", "gradient_accumulation", "effective_batch_size"}
+    checkpoint_manager = TrainingCheckpointManager(
+        run_dir=run_dir,
+        model=model,
+        optimizer=optimizer,
+        loaders=train_loaders,
+        metadata=training_config,
+        interval_seconds=args.checkpoint_interval_seconds,
+        mutable_metadata_keys=mutable_keys,
+    )
+
+    if args.resume_checkpoint is not None or (args.resume_run_dir is not None and checkpoint_manager.latest_path.is_file()):
+        resume_path = args.resume_checkpoint or checkpoint_manager.latest_path
+        resume_progress = checkpoint_manager.restore(resume_path, metrics_path=metrics_path)
+        checkpoint_manager.maybe_save(resume_progress, metrics_path)
+        start_epoch = int(resume_progress["epoch"])
+        first_update = int(resume_progress["next_update_index"])
+        global_step = int(resume_progress["global_step"])
+        log_event(run_dir, "train_multisource", f"restored from={resume_path} progress={resume_progress}")
     else:
-        model=load_pretrained_with_adapter(args.weights,rank=args.rank).to(device)
-    optimizer=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=args.lr)
-    if args.resume is not None:
-        restore_checkpoint(model,optimizer,args.resume,args.model,args.rank)
-    out=Path(args.output)
-    if out.exists() and any(out.iterdir()):
-        raise FileExistsError(f'refusing to overwrite an existing run directory: {out}')
-    out.mkdir(parents=True,exist_ok=True)
-    if hasattr(dataset,'index_report'):
-        with (out/'train_index.csv').open('w',encoding='utf8',newline='') as f:
-            writer=csv.DictWriter(f,fieldnames=['recording','status','windows','reason']);writer.writeheader();writer.writerows(dataset.index_report)
-    if preset is not None:
-        import json
-        (out/'augmentation_preset.json').write_text(json.dumps(preset,ensure_ascii=False,indent=2),encoding='utf-8')
-    metrics=out/'train_steps.csv'
-    if metrics.exists(): raise FileExistsError(f'refusing to append to existing run: {metrics}')
-    for epoch in range(args.epochs):
-        train_epoch(model,loader,optimizer,device,epoch,metrics,args.max_batches)
-    torch.save({'model':model.state_dict(),'optimizer':optimizer.state_dict(),
-                'rank':args.rank,'base_weights':str(Path(args.weights).resolve()),
-                'dataset_folder':str(Path(args.folder).resolve()),'epochs':args.epochs,'architecture':args.model,
-                'seed':args.seed},out/'checkpoint.pt')
-    if args.validate:
-        evaluate(model,DataLoader(val,batch_size=args.batch_size,shuffle=False,num_workers=0),device,
-                 out/'validation_predictions.csv',args.validation_max_batches)
-    print('training results:',out)
+        start_epoch = 0
+        first_update = 0
+        global_step = 0
+        checkpoint_manager.save({"epoch": 0, "next_update_index": 0, "global_step": 0}, metrics_path, reason="initial")
+
+    watchdog_stop_file = run_dir / ".checkpoint_watchdog.stop"
+    watchdog_stop_file.unlink(missing_ok=True)
+    watchdog_log_dir = Path("D:/Programs/AGENTIC/logs")
+    watchdog_log_dir.mkdir(parents=True, exist_ok=True)
+    watchdog_process = subprocess.Popen(
+        [
+            sys.executable, "-m", "gaze_pipeline.checkpoint_watchdog",
+            "--run-dir", str(run_dir),
+            "--interval-seconds", str(int(args.checkpoint_interval_seconds)),
+            "--stop-file", str(watchdog_stop_file),
+            "--log-file", str(watchdog_log_dir / f"{run_dir.name}_checkpoint_watchdog.log"),
+            "--owner-pid", str(os.getpid()),
+        ],
+        cwd=str(mvp_root),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    try:
+        for epoch in range(start_epoch, args.epochs):
+            for ds in train_datasets.values():
+                _set_epoch_recursive(ds, epoch)
+
+            def save_if_due(progress):
+                if watchdog_process.poll() is not None:
+                    raise RuntimeError("wall-clock checkpoint watchdog exited during training")
+                saved = checkpoint_manager.maybe_save(progress, metrics_path)
+                if saved is not None:
+                    log_event(run_dir, "train_multisource", f"wallclock_checkpoint path={saved.name} progress={progress}")
+
+            res = train_mixed_epoch(
+                model=model,
+                loaders=train_loaders,
+                optimizer=optimizer,
+                device=device,
+                epoch=epoch,
+                output_csv=metrics_path,
+                source_mix=DEFAULT_SOURCE_MIX,
+                steps=args.steps,
+                accumulation_steps=args.grad_accumulation,
+                seed=args.seed,
+                use_faces=use_faces,
+                start_update_index=first_update if epoch == start_epoch else 0,
+                global_step_start=global_step,
+                checkpoint_callback=save_if_due,
+            )
+            global_step += res["optimizer_steps"]
+            ckpt = checkpoint_manager.save(
+                {"epoch": epoch + 1, "next_update_index": 0, "global_step": global_step},
+                metrics_path,
+                reason="epoch_end",
+            )
+            log_event(run_dir, "train_multisource", f"epoch_end epoch={epoch + 1} global_step={global_step} ckpt={ckpt.name}")
+    finally:
+        watchdog_stop_file.write_text("stop\n", encoding="utf-8")
+        try:
+            watchdog_process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            watchdog_process.terminate()
+            watchdog_process.wait(timeout=10)
+        watchdog_stop_file.unlink(missing_ok=True)
+
+    validation_counts = {}
+    validation_summaries = []
+    for name, loader in validation_loaders.items():
+        path = run_dir / f"validation_{name.lower()}.csv"
+        validation_counts[name] = evaluate(
+            model, loader, device, path, max_batches=args.validation_max_batches, use_faces=use_faces
+        )
+        summary = summarize_prediction_csv(path, source=f"val:{name}")
+        validation_summaries.append({
+            **summary,
+            "batches_evaluated": min(len(loader), args.validation_max_batches) if args.validation_max_batches else len(loader),
+            "batches_limit": args.validation_max_batches,
+        })
+        log_event(
+            run_dir,
+            "val_summary",
+            f"source={name} mean={summary['mean_angular_error_deg']:.4f} median={summary['median_angular_error_deg']:.4f} r2={summary['r2_gaze_vector_mean']:.4f}",
+        )
+    (run_dir / "validation_prediction_counts.json").write_text(json.dumps(validation_counts, indent=2), encoding="utf-8")
+    pd.DataFrame(validation_summaries).to_csv(run_dir / "validation_summary.csv", index=False, encoding="utf-8-sig")
+
+    test_counts = {}
+    test_summaries = []
+    test_evaluated_indices = {}
+    for name, loader in test_loaders.items():
+        path = run_dir / f"test_{name.lower()}.csv"
+        evaluated_indices = []
+        test_counts[name] = evaluate(
+            model, loader, device, path, max_batches=None, use_faces=use_faces, evaluated_indices=evaluated_indices
+        )
+        test_evaluated_indices[name] = evaluated_indices
+        test_summaries.append(summarize_prediction_csv(path, source=f"test:{name}"))
+    (run_dir / "test_prediction_counts.json").write_text(json.dumps(test_counts, indent=2), encoding="utf-8")
+    (run_dir / "test_evaluated_window_indices.json").write_text(json.dumps(test_evaluated_indices, indent=2), encoding="utf-8")
+    pd.DataFrame(test_summaries).to_csv(run_dir / "test_summary.csv", index=False, encoding="utf-8-sig")
+    evaluation_scope = {
+        "validation_max_batches_per_source": args.validation_max_batches,
+        "validation_datasets": list(validation_loaders),
+        "test_datasets": list(test_loaders),
+        "test_uses_video_only": set(test_loaders) == {"SYNTHETIC_OWN_VIDEO"},
+        "test_window_count_by_source": {name: len(loader.dataset) for name, loader in test_loaders.items()},
+    }
+    (run_dir / "evaluation_scope.json").write_text(json.dumps(evaluation_scope, indent=2), encoding="utf-8")
+
+    unique_summaries = []
+    for name in test_loaders:
+        raw_path = run_dir / f"test_{name.lower()}.csv"
+        unique_path = run_dir / f"test_{name.lower()}_unique_central_context.csv"
+        summary_path = run_dir / f"test_{name.lower()}_unique_central_context_summary.csv"
+        deduplicate_prediction_csv(
+            raw_path,
+            synth_video_root / "cam_left/metadata.parquet",
+            unique_path,
+            summary_path,
+            window_length=args.length,
+            window_stride=args.stride,
+            frame_step=args.synth_frame_step,
+        )
+        unique_summaries.append(pd.read_csv(summary_path).iloc[0].to_dict())
+    pd.DataFrame(unique_summaries).to_csv(run_dir / "test_summary_unique_central_context.csv", index=False, encoding="utf-8-sig")
+
+    if "SYNTHETIC_OWN_VIDEO" in test_loaders:
+        manifest_path = write_evaluation_manifest(
+            run_dir,
+            processed_window_indices=test_evaluated_indices["SYNTHETIC_OWN_VIDEO"],
+            total_windows=len(test_loaders["SYNTHETIC_OWN_VIDEO"].dataset),
+        )
+        log_event(run_dir, "evaluate_multisource", f"manifest={manifest_path}")
+
+    if args.publish_sheets:
+        receipt = publish_metrics(run_dir)
+        log_event(run_dir, "google_sheets_sync", f"published row={receipt['row']} transport={receipt['transport']}")
+        print("Google Sheets updated:", receipt)
+    print("Run completed:", run_dir)
 
 
-if __name__=='__main__':
+if __name__ == "__main__":
     main()

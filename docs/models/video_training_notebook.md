@@ -13,7 +13,7 @@
 
 ## Что выполняет ноутбук
 
-`mvp/notebooks/video_gaze_peft_training.ipynb` показывает тренировочный конвейер от архивов и таблиц метаданных до видеокропов, целевых углов, батчей, PEFT, forward pass, обучения и экспорта предсказаний. По умолчанию `RUN_TRAINING=False`: notebook строит данные и модель, выполняет forward pass, но не меняет веса. Чтобы провести настоящее обучение, нужно установить `RUN_TRAINING=True` и запустить обучающую и validation ячейки.
+`mvp/notebooks/training/video_gaze_peft_training.ipynb` показывает тренировочный конвейер от архивов и таблиц метаданных до видеокропов, целевых углов, батчей, PEFT (`VideoTemporalAdapter`, `CrossViewFusionAdapter`), forward pass, обучения и экспорта предсказаний. По умолчанию `RUN_TRAINING=False`: notebook строит данные и модель, выполняет forward pass, но меняет веса только при явном включении. Чтобы провести настоящее обучение, нужно установить `RUN_TRAINING=True` и запустить обучающую и validation ячейки.
 
 EVE, SYNTHETIC_OWN video, SYNTHETIC_OWN still, MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE загружаются своими Dataset/adapters. Фото — это `T=1` и один вид с двумя кропами глаз; видео — `T=32` и четыре кропа (две камеры × два глаза). Они не объединяются в один tensor batch с разным числом потоков. Источник выбирается по отдельной квоте optimizer steps.
 
@@ -40,29 +40,30 @@ EVE, SYNTHETIC_OWN video, SYNTHETIC_OWN still, MPIIFaceGaze, ColumbiaGaze, Gaze3
 | 29–34 | Участники и окна SYNTHETIC_OWN, разница raw EVE webcam и `*_eyes.mp4`, загрузка только EVE через `make_eve_dataset`, свойства видео и HDF5 разметка. |
 | 35–38 | Параметры ручного augmentation preset, полные Dataset/DataLoader, количество окон, метки и формы тензоров каждого источника. |
 | 39–40 | Проверка `eye center → target ray → screen pixel` по GT-центрам и покадровой позе экрана из MetaHuman camera keys. |
-| 41–42 | Тот же MediaPipe-кроппер, что используется при обучении; задержка, маска, видимость брови, размеры square crop. |
-| 43–44 | Видео EVE и SYNTHETIC_OWN до/после текущих аугментаций. |
-| 45–47 | Исполняемые builders EyeNet-GRU/ST-Gaze, checkpoint hash, все параметры и LoRA формы; инференс на `T=32`, четыре потока. |
-| 48–51 | Опциональный вызов общего mixed-source trainer и отдельные CSV val/test предсказаний. |
-| 52–53 | Итоговый список результатов запуска и закрытие MediaPipe ресурса. |
+| 41–45 | Бенчмарк MediaPipe, визуализация кадров каждого датасета, отдельная разметка MediaPipe, кропы ДО и ПОСЛЕ перспективной нормализации `W`, а также заполнение, размер, разрешение и видео `StereoRingBuffer`. |
+| 46–47 | Видео EVE и SYNTHETIC_OWN до/после текущих аугментаций. |
+| 48–50 | Исполняемые builders EyeNet-GRU/ST-Gaze, checkpoint hash, все параметры и LoRA формы; инференс на `T=32`, четыре потока. |
+| 51–54 | Опциональный вызов общего mixed-source trainer, оценка validation/test и запись `test_evaluated_window_indices.json`. |
+| 55–58 | Дедупликация test-предсказаний по центральному контексту окна, запись `evaluation_complete.json`, программная верификация и опциональная публикация в Google Sheets (`PUBLISH_TO_GOOGLE_SHEETS=False`). |
+| 59–62 | Итоговый список файлов запуска, статистика MediaPipe по EVE и отдельная секция Tier 2 full test inference. |
 
 ## Подача данных и распределение
 
-Стартовый `SOURCE_MIX` задаёт долю optimizer steps: EVE — 35%, видео SYNTHETIC_OWN — 35%, статические SYNTHETIC_OWN — 10%, MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE — по 5%. При 200 optimizer steps это 70, 70, 20 и по 10 шагов на четыре фото-набора. Один optimizer step обрабатывает 32 микробатча по 2 примера: `2 × 32 = 64` последовательности в эффективном batch; GPU держит только `2` примера одновременно.
+Стартовый `SOURCE_MIX` задаёт долю optimizer steps по **6 активным источникам**: EVE — 35%, видео SYNTHETIC_OWN — 35%, статические SYNTHETIC_OWN — 10%, MPIIFaceGaze — 7.5%, RT-GENE — 7.5%, ColumbiaGaze — 5% (`Gaze360` исключён из-за средней дистанции до камеры ~2 м). При `TRAIN_STEPS_PER_EPOCH = 80` это 28, 28, 8, 6, 6 и 4 optimizer steps. Один optimizer step накапливает `GRAD_ACCUMULATION = 16` микробатчей по `MICRO_BATCH_SIZE = 8`: `8 × 16 = 128` последовательностей в эффективном batch.
 
-| Источник | Train | Val | Test | Окно | Разделение |
+| Источник | Train | Val | Test | Субъекты (train/val/test) | Статус и разбиение |
 | --- | ---: | ---: | ---: | --- | --- |
-| EVE | 80 939 | 9 339 | — | 32 paired frames, 4 eye streams | Официальные участники EVE и доступные HDF5 splits. |
-| SYNTHETIC_OWN video | 5 580 | 930 | 930 | 32 frames; на вход берётся каждый 2-й исходный кадр | 6/1/1 субъектов из 8; Vivian фиксирована в train из-за её статических кадров. |
-| SYNTHETIC_OWN still | 2 400 | 1 200 | — | 1 frame, 2 eye crops | Сессия val показана как внутрисубъектная проверка, не независимый test. |
-| MPIIFaceGaze | 30 498 | 2 904 | 4 265 | 1 frame, 2 eye crops | Участники, seed 42. |
-| ColumbiaGaze | 4 620 | 525 | 735 | 1 frame, 2 eye crops | Участники, seed 42. |
-| Gaze360 | 106 819 | 15 798 | 13 896 | 1 frame, 2 eye crops | Участники, seed 42; соседние кадры личности не делятся между частями. |
-| RT-GENE | 85 133 | 11 947 | 17 478 | 1 frame, 2 eye crops | Участники, seed 42. |
+| EVE | 80 939 (из 1 382 826 пар) | 9 339 (из 159 100 пар) | — | 39 / 5 / 0 | Активен; `T=32`, 4 потока; папки EVE (`train*`/`val*`) |
+| SYNTHETIC_OWN video | 5 580 (93 000 шаг-2 пар) | 930 (15 500 шаг-2 пар) | 930 (15 500 шаг-2 пар) | 6 / 1 / 1 | Активен (единственный video test); `T=32, step=2`; `vivian` в train, 7 остальных 5/1/1 (`seed=42`) |
+| SYNTHETIC_OWN still | 2 400 | 1 200 (`val_session_holdout`) | — | 1 / 0 (same `vivian`) / 0 | Train активен; `val_session_holdout` исключён из независимого val |
+| MPIIFaceGaze | 30 498 | 2 904 | 4 265 | 12 / 1 / 2 | Train+val активны; 80/10/10 по субъектам (`seed=42`) |
+| ColumbiaGaze | 4 620 | 525 | 735 | 44 / 5 / 7 | Train+val активны; 80/10/10 по субъектам (`seed=42`) |
+| RT-GENE | 85 133 | 11 947 | 17 478 | 12 / 1 / 2 | Train+val активны; 80/10/10 по субъектам (`seed=42`) |
+| **Gaze360** | 0 (исключён) | 0 (исключён) | 0 (исключён) | 410 в сыром архиве (`172 259` кадров) | **Исключён**: дистанция ~2 м, недостаточное разрешение глаз |
 
-Числа этой таблицы повторно выводятся кодом в ячейке 38 и экспортируются в `source_tensor_shapes.csv`, `photo_dataset_inventory.csv`, `synthetic_own_video_inventory.csv` и `eve_recording_inventory.csv` в папке run. Числа могут измениться при изменении файлов данных, split seed, stride или фильтров.
+Числа этой таблицы вычисляются кодом и экспортируются в `full_dataset_summary.csv`, `full_dataset_totals.json`, `eve_split_summary.csv`, `source_tensor_shapes.csv`, `photo_dataset_inventory.csv`, `synthetic_own_video_inventory.csv` и `eve_recording_inventory.csv` в папке `RUN_DIR`.
 
-Модель получает RGB square crops размером `128×128`; Mediapipe head pose — отдельный input EyeNet. ST-Gaze также получает face crop `128×128`. Маска сохраняется для измерения области радужки/век и контроля качества; авторские checkpoints не меняются на 4-канальные входы.
+Модель получает перспективно-нормализованные RGB-кропы `128×128` (`PERSPECTIVE_NORMALIZATION = True` через матрицу `W` виртуальной камеры и поворот углов `R_norm`); MediaPipe head pose — отдельный input EyeNet. ST-Gaze также получает перспективно-нормализованный face crop `128×128`. Маска сохраняется для диагностики видимости глаза.
 
 ## Модели и веса
 
@@ -72,7 +73,7 @@ EVE, SYNTHETIC_OWN video, SYNTHETIC_OWN still, MPIIFaceGaze, ColumbiaGaze, Gaze3
 
 Локально подключены EyeNet-GRU Tier 2 (`mvp/models/weights/eve/eve_eyenet_GRU.pt`) и ST-Gaze Tier 2 (`mvp/third_party/st_gaze/weights/efficientnet_b3/best.pth`). Для Tier 1 EyeNet и ST-Gaze вызывают TorchVision/авторский backbone loader; файлы загружаются по фактическому выбору этого тира. В матрице для прочих моделей отделены локальные файлы от внешних ссылок и от отсутствующих/неприменимых backbone weights.
 
-Аугментации загружаются из `mvp/gaze_pipeline/augmentation_preset.json`. Последняя ячейка `mvp/notebooks/aug/video_augmentation_lab.ipynb` показывает итоговое видео и сохраняет именно этот preset. В обучении применяется максимум `2` операции на клип; параметры и enabled/p выводятся до загрузки Dataset. Val/test создаются с `augmentation_configs=None`.
+Аугментации загружаются из `mvp/gaze_pipeline/augmentation_preset.json`. Последняя ячейка `mvp/notebooks/prepare_data/aug/old/video_augmentation_lab.ipynb` показывает итоговое видео и сохраняет именно этот preset. В обучении применяется максимум `2` операции на клип; параметры и enabled/p выводятся до загрузки Dataset. Val/test создаются с `augmentation_configs=None`.
 
 ## Файлы с реализацией
 
@@ -80,41 +81,29 @@ EVE, SYNTHETIC_OWN video, SYNTHETIC_OWN still, MPIIFaceGaze, ColumbiaGaze, Gaze3
 | --- | --- |
 | `mvp/gaze_pipeline/vision.py:22–85` | Строит квадратный кроп каждого глаза с бровью и возвращает RGB-кроп, маску и долю видимости. |
 | `mvp/gaze_pipeline/vision.py:88–111` | Строит квадратный кроп лица. |
-| `mvp/gaze_pipeline/vision.py:114–127` | Переводит rotation matrix MediaPipe в углы головы. |
-| `mvp/gaze_pipeline/vision.py:128–177` | Один раз на кадр запускает FaceLandmarker и возвращает кропы глаз, маски, лицо и landmarks. |
-| `mvp/gaze_pipeline/eve_video_training.py:26–124` | Определяет EyeNet, LoRA, загрузчик весов, Tier 0/1/2 builder и угловую функцию потерь. |
-| `mvp/gaze_pipeline/eve_video_training.py:127–308` | Определяет последовательностный Dataset только для EVE; raw-видео EVE проходят через переданный MediaPipe extractor. |
-| `mvp/gaze_pipeline/eve_video_training.py:311–357` | Создаёт EVE Dataset из EVE-метаданных и записей. |
-| `mvp/gaze_pipeline/multisource_video_data.py:13–72` | Преобразует target-углы и строит воспроизводимые разбиения субъектов. |
-| `mvp/gaze_pipeline/multisource_video_data.py:75–95` | Читает и проверяет клипы. |
-| `mvp/gaze_pipeline/multisource_video_data.py:98–242` | Адаптер видео SYNTHETIC_OWN: сопоставляет камеры по `subject/take/frame`, вырезает MediaPipe crops и возвращает метки взгляда. |
-| `mvp/gaze_pipeline/multisource_video_data.py:245–348` | Адаптер четырёх фотонаборов и статических кадров SYNTHETIC_OWN. |
-| `mvp/gaze_pipeline/st_gaze_training.py:13–52` | Обёртка ST-Gaze с его temporal блоком. |
-| `mvp/gaze_pipeline/st_gaze_training.py:55–78` | Загружает checkpoint ST-Gaze и добавляет LoRA. |
-| `mvp/gaze_pipeline/st_gaze_training.py:81–116` | Строит Tier 0/1/2 для ST-Gaze. |
-| `mvp/gaze_pipeline/train_eve_peft.py:17–69` | Выполняет одну train-эпоху для одного источника. |
-| `mvp/gaze_pipeline/train_eve_peft.py:72–91` | Строит расписание долей источников по optimizer steps. |
-| `mvp/gaze_pipeline/train_eve_peft.py:94–166` | Обучает по расписанию источников с gradient accumulation. |
-| `mvp/gaze_pipeline/train_eve_peft.py:170–204` | Считает метрики и экспортирует предсказания validation/test. |
-| `mvp/gaze_pipeline/train_eve_peft.py:207–280` | Запускает общий trainer и сохраняет модель/метрики. |
-| `mvp/gaze_pipeline/augmentation_selection.py:8–22` | Выбирает не более N включённых трансформаций. |
-| `mvp/gaze_pipeline/augmentation_selection.py:25–40` | Применяет выбранные настройки согласованно к видеоклипу и глазным потокам. |
-| `mvp/gaze_pipeline/augmentation_selection.py:43–53` | Сохраняет и загружает общий preset аугментаций. |
-| `mvp/gaze_pipeline/geometry.py:6–30` | Нормализует луч и находит пересечение с экранной плоскостью в пикселях. |
+| `mvp/gaze_pipeline/vision.py:118–198` | Переводит rotation matrix MediaPipe в углы головы (`head_angles_rad`, `head_rotation_cv`). |
+| `mvp/gaze_pipeline/perspective_normalization.py` | Перспективная нормализация виртуальной камеры `W` (`Zhang et al. / EVE`). |
+| `mvp/gaze_pipeline/ring_buffer.py` | Кольцевой буфер `StereoRingBuffer(T=32, S=4)` для стереоинференса в реальном времени. |
+| `mvp/gaze_pipeline/cross_view_adapter.py` | Конфигурируемый `CrossViewFusionAdapter` (`before_temporal`, `after_temporal`, `after_gru`, `before_and_after_gru`, `mlp`/`attention`). |
+| `mvp/gaze_pipeline/video_export.py` | Экспорт кликабельных видео `H.264 / yuv420p` (`+faststart`) для Jupyter/VS Code. |
+| `mvp/gaze_pipeline/eve_video_training.py` | Определяет `EyeNet`, `LowRankAdapter`, интеграцию `CrossViewFusionAdapter`, Tier 0/1/2 builder, `EVESequence` и угловую функцию потерь. |
+| `mvp/gaze_pipeline/multisource_video_data.py` | Адаптеры `SYNTHETIC_OWN_VIDEO`, `SYNTHETIC_OWN_STILL`, `MPIIFaceGaze`, `ColumbiaGaze`, `RT-GENE`. |
+| `mvp/gaze_pipeline/st_gaze_training.py` | Обёртка ST-Gaze, LoRA и Tier 0/1/2 builder. |
+| `mvp/gaze_pipeline/train_eve_peft.py` | Смешанный trainer, `build_source_schedule`, оценка и сбор `evaluated_indices`. |
+| `mvp/gaze_pipeline/augmentation_selection.py` | Выбор и применение до $N$ аугментаций + пресет. |
+| `mvp/gaze_pipeline/geometry.py` | DLT-триангуляция и пересечение луча с экраном в мм/пикселях. |
 
 ## Выполненная проверка
 
-Ноутбук выполнен целиком с `RUN_TRAINING=False`; все code cells завершились без исключений. Он вывел входные и целевые формы  списки участников  количество примеров по источникам  свойства raw/normalized EVE-видео  аугментационные видео  задержку MediaPipe  SHA-256 checkpoint  формы LoRA и выходы forward. Веса не обновлялись. Для проверки экрана использовано 14 870 валидных GT-лучей из 8 субъектов и двух глаз; экран строится по `camera_transforms.center` каждого кадра. Средняя ошибка пересечения — 0.0370549682 px  p95 — 0.0592470984 px  максимум — 0.0776411546 px.
-
-Этот результат проверяет согласованность записанных MetaHuman GT-центров, target XYZ, пиксельных labels и camera keys. Он не измеряет качество MediaPipe или будущей модели и не подтверждает реальную физическую калибровку монитора.
+Ноутбук выполнен целиком с `RUN_TRAINING=False`; все 84 ячейки завершились без исключений. Он вывел входные и целевые формы, списки участников, полную сводку активного датасета (`full_dataset_summary.csv`, `full_dataset_totals.json`), H.264 видео `StereoRingBuffer` и аугментаций, `1:1` код модулей обучения (раздел 16), SHA-256 checkpoint и выходы forward. Веса не обновлялись.
 
 ## Карта файлов
 
-- `docs/models/video_training_notebook.md`, строки 1–2 — заголовок; строки 3–13 — содержание; строки 14–19 — что выполняет ноутбук; строки 20–31 — требования пользователя; строки 32–48 — ячейки; строки 49–66 — данные и распределение; строки 67–76 — модели и веса; строки 77–104 — карта кода; строки 105–110 — выполненная проверка; строки 111–120 — карта файлов.
-- `mvp/notebooks/video_gaze_peft_training.ipynb`, 54 ячейки — интерактивный pipeline с сохранёнными outputs и видео.
+- `docs/models/video_training_notebook.md`, строки 1–122 — структура ноутбука и карта реализации.
+- `mvp/notebooks/training/video_gaze_peft_training.ipynb`, 84 ячейки — интерактивный pipeline с сохранёнными outputs, визуализацией MediaPipe/`W`, H.264 видео `StereoRingBuffer` и кодом `1:1` модулей обучения.
+- `mvp/notebooks/training/cross_view_fusion_adapter_experiments.ipynb` — эксперименты с расположением и размером `CrossViewFusionAdapter` + код `1:1` `cross_view_adapter.py` и `eve_video_training.py`.
+- `mvp/notebooks/inference/realtime_ring_buffer_inference.ipynb` — `1:1` модули инференса и H.264 демо `StereoRingBuffer`.
 - `docs/models/video_model_registry.csv`, 18 строк моделей — сверенные строки Google Sheet.
 - `docs/models/video_training_tiers.csv`, 54 строк данных — состояния Tier 0/1/2.
-- `docs/models/video_training_readiness.csv`, 18 строк данных — компактный status summary.
-- `mvp/TESTS/test_video_training_notebook.py:15–103` — сверяет главы/тиры всех моделей, все источники, общий preset и сохранённый случайный отброшенный pair preview EVE.
-- `mvp/TESTS/test_video_augmentation_comparison.py:53–161` — проверяет код и сохранённые видеопревью 84 аугментаций и интерактивные параметры.
-- `mvp/TESTS/test_augmentation_selection.py:59–99` — сверяет параметры 84 операций ручной лаборатории с конфигурацией обучения.
+- `mvp/TESTS/test_video_training_notebook.py` — сверяет главы/тиры всех моделей, все источники, общий preset и `DATA/eve/eve_data_audit.ipynb`.
+- `mvp/TESTS/test_notebook_py_1to1.py` — проверяет `1:1` наличие всех модулей `mvp/gaze_pipeline/*.py` в отсортированных ноутбуках.

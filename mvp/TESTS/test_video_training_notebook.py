@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "video_gaze_peft_training.ipynb"
+NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "training" / "video_gaze_peft_training.ipynb"
 
 
 def _read_csv(path):
@@ -98,7 +98,7 @@ def test_manual_augmentation_lab_writes_the_preset_used_by_training():
     notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     training_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
     augmentation_lab = json.loads(
-        (PROJECT_ROOT / "mvp" / "notebooks" / "aug" / "video_augmentation_lab.ipynb").read_text(encoding="utf-8")
+        (PROJECT_ROOT / "mvp" / "notebooks" / "prepare_data" / "aug" / "old" / "video_augmentation_lab.ipynb").read_text(encoding="utf-8")
     )
     final_cell = "".join(augmentation_lab["cells"][-1].get("source", []))
     assert "augmentation_preset.json" in training_source
@@ -108,7 +108,7 @@ def test_manual_augmentation_lab_writes_the_preset_used_by_training():
 
 def test_eve_audit_notebook_has_an_executed_random_discarded_pair_preview():
     audit = json.loads(
-        (PROJECT_ROOT / "mvp" / "notebooks" / "eve_data_audit.ipynb").read_text(encoding="utf-8")
+        (PROJECT_ROOT / "DATA" / "eve" / "eve_data_audit.ipynb").read_text(encoding="utf-8")
     )
     cell = next(
         cell
@@ -132,3 +132,52 @@ def test_eve_audit_notebook_has_an_executed_random_discarded_pair_preview():
         output.get("output_type") == "display_data" and "image/png" in output.get("data", {})
         for output in cell.get("outputs", [])
     )
+
+
+def test_notebook_exports_full_dataset_and_photo_test_inventory():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    assert 'for split in ("train", "val", "test"):' in source
+    assert "eve_split_summary.csv" in source
+    assert "full_dataset_summary.csv" in source
+    assert "full_dataset_totals.json" in source
+    assert "unique_active_subjects_assigned_total" in source
+
+
+def test_notebook_tracks_evaluation_manifest_and_sheets_sync():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    assert "evaluated_indices=evaluated_indices" in source
+    assert "test_evaluated_window_indices.json" in source
+    assert "write_evaluation_manifest(" in source
+    assert "prepare_metrics(RUN_DIR)" in source
+    assert "publish_metrics(RUN_DIR)" in source
+    assert "PUBLISH_TO_GOOGLE_SHEETS = False" in source
+
+
+def test_google_sheets_review_notebook_uses_shared_sync_module():
+    review_path = PROJECT_ROOT / "mvp" / "notebooks" / "metric_scoring" / "google_sheets_automatic_update_review.ipynb"
+    notebook = json.loads(review_path.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    assert "from gaze_pipeline.google_sheets_sync import" in source
+    assert "resolve_sheet_row_spec" in source
+    assert "prepare_metrics" in source
+    assert "publish_metrics" in source
+    assert "PUBLISH_TO_GOOGLE_SHEETS = False" in source
+
+
+def test_notebook_enables_perspective_normalization_excludes_gaze360_and_demos_ring_buffer():
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    assert "PERSPECTIVE_NORMALIZATION = True" in source
+    assert "EXCLUDED_PHOTO_SOURCES" in source
+    assert '"GAZE360"' in source
+    assert '"RTGENE"' in source
+    assert "I:/Саша/ВКР/eve_dataset.zip" in source
+    assert '"cross_view_placement": CROSS_VIEW_PLACEMENT' in source
+    assert "interval_seconds=900" in source
+    assert "StereoRingBuffer" in source
+    assert "ring_buffer_specs.json" in source
+    assert "dataset_crops_normalization_stats.csv" in source
+
+
