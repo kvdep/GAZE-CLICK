@@ -430,7 +430,7 @@ def build_compiled_datasets(
     seed: int = 42,
     perspective_normalization: bool = True,
     eve_zip: Path | None = None,
-    crop_cache_dir: Path | None = Path("D:/Programs/AGENTIC/scratch/gaze_crop_cache"),
+    crop_cache_dir: Path | None = Path(__file__).resolve().parents[2] / "DATA" / "TRAINING_CACHE",
 ):
     """Construct all 5 active compiled datasets (EVE, SYNTHETIC_OWN video+still, MPIIFaceGaze, ColumbiaGaze)."""
     from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
@@ -722,7 +722,7 @@ def main():
     parser.add_argument("--resume-checkpoint", default=None)
     parser.add_argument("--init-from-checkpoint", default=None)
     parser.add_argument("--eve-zip", default=None)
-    parser.add_argument("--crop-cache-dir", default="D:/Programs/AGENTIC/scratch/gaze_crop_cache")
+    parser.add_argument("--crop-cache-dir", default=str(project_root / "DATA" / "TRAINING_CACHE"))
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
     parser.add_argument("--no-augmentations", action="store_true")
     parser.add_argument("--no-perspective-normalization", action="store_true")
