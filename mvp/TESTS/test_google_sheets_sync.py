@@ -145,12 +145,15 @@ def test_prepare_metrics_accepts_early_stopped_and_enforces_min_steps(tmp_path):
     config["train_steps_per_epoch"] = 10
     config["epochs"] = 1
     config["early_stopping_min_steps"] = 2
+    config["backbone"] = {"feature_channels": [64, 128, 256]}
     (run_dir / "training_config.json").write_text(json.dumps(config), encoding="utf-8")
 
+    ckpt_metadata = dict(config)
+    ckpt_metadata["backbone"] = {"feature_channels": (64, 128, 256)}
     torch.save(
         {
             "format_version": 1,
-            "metadata": config,
+            "metadata": ckpt_metadata,
             "progress": {"epoch": 0, "global_step": 2, "early_stopped": True, "best_step": 1},
         },
         run_dir / "latest_resume.pt",

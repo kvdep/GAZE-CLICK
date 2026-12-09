@@ -245,7 +245,8 @@ def prepare_metrics(
             or int(progress.get("epoch", -1)) != int(config["epochs"])
         ):
             raise ValueError("Checkpoint training progress does not match completed epochs and steps")
-    if checkpoint.get("metadata") != config:
+    checkpoint_metadata = json.loads(json.dumps(checkpoint.get("metadata"), ensure_ascii=False))
+    if checkpoint_metadata != config:
         raise ValueError("Checkpoint metadata differs from training_config.json")
 
     with (run_dir / "train_metrics.csv").open(encoding="utf-8-sig", newline="") as handle:
