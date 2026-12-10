@@ -881,6 +881,10 @@ def evaluate_compiled_test_suite(
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     mvp_root = Path(__file__).resolve().parents[1]
     project_root = mvp_root.parent
     os.environ.setdefault("MPLCONFIGDIR", str(mvp_root / "models/matplotlib_cache"))
