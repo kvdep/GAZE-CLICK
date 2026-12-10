@@ -9,6 +9,8 @@ NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "training" / "video_gaze_pe
 
 ARCH_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "training" / "model_architectures_and_dataflow_review.ipynb"
 AGNOSTIC_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "inference" / "agnostic_gaze_inference_pipeline.ipynb"
+INFERENCE_EVAL_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "inference" / "model_inference_and_real_video_eval.ipynb"
+TIER2_NORM_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "inference" / "tier2_normalization_review.ipynb"
 EXPERIMENT_PLAN_PATH = PROJECT_ROOT / "mvp" / "docs" / "training" / "EXPERIMENT_PLAN.md"
 
 
@@ -18,11 +20,21 @@ def _read_csv(path):
 
 
 def test_review_notebooks_have_top_level_table_of_contents_and_complete_specs():
-    for nb_path in (NOTEBOOK_PATH, ARCH_NOTEBOOK_PATH, AGNOSTIC_NOTEBOOK_PATH):
+    assert TIER2_NORM_NOTEBOOK_PATH.is_file(), "tier2_normalization_review.ipynb must live in mvp/notebooks/inference/"
+    assert not (PROJECT_ROOT / "mvp" / "notebooks" / "metric_scoring" / "tier2_normalization_review.ipynb").exists()
+
+    for nb_path in (NOTEBOOK_PATH, ARCH_NOTEBOOK_PATH, AGNOSTIC_NOTEBOOK_PATH, INFERENCE_EVAL_NOTEBOOK_PATH, TIER2_NORM_NOTEBOOK_PATH):
         assert nb_path.is_file(), f"Missing review notebook: {nb_path}"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         first_cell = "".join(nb["cells"][0].get("source", []))
         assert "## Оглавление" in first_cell, f"{nb_path.name} cell 0 must start with ## Оглавление"
+        # Guard against corrupted LaTeX escapes (e.g. non-raw \text -> <TAB>ext or \frac -> <FF>rac).
+        for idx, cell in enumerate(nb["cells"]):
+            if cell.get("cell_type") != "markdown":
+                continue
+            md_txt = "".join(cell.get("source", []))
+            for bad in ("\t", "\x0c", "\x08"):
+                assert bad not in md_txt, f"Corrupted escape char {bad!r} in {nb_path.name}[cell {idx}]"
 
     arch_nb = json.loads(ARCH_NOTEBOOK_PATH.read_text(encoding="utf-8"))
     arch_source = "\n".join("".join(c.get("source", [])) for c in arch_nb["cells"])
@@ -31,11 +43,14 @@ def test_review_notebooks_have_top_level_table_of_contents_and_complete_specs():
     for bb in ("yolo26n", "yolo26s", "convnext_tiny"):
         assert bb in arch_source, f"Architecture notebook missing backbone {bb}"
     assert "register_forward_hook" in arch_source
+    assert "render_interactive_svg_diagram" in arch_source
 
     ag_nb = json.loads(AGNOSTIC_NOTEBOOK_PATH.read_text(encoding="utf-8"))
     ag_source = "\n".join("".join(c.get("source", [])) for c in ag_nb["cells"])
     assert "AgnosticGazePipeline" in ag_source
     assert "adapter_path=" in ag_source
+    assert "write_h264_mp4" in ag_source
+    assert "display_playable_video" in ag_source
 
     assert EXPERIMENT_PLAN_PATH.is_file()
     plan_text = EXPERIMENT_PLAN_PATH.read_text(encoding="utf-8")
@@ -90,14 +105,14 @@ def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors(
 
 
 def test_notebook_has_separate_tier2_full_test_inference_section():
-    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    notebook = json.loads(INFERENCE_EVAL_NOTEBOOK_PATH.read_text(encoding="utf-8"))
     cells = [
         "".join(cell.get("source", []))
         for cell in notebook["cells"]
     ]
     section = next(
         source for source in cells
-        if source.lstrip().startswith("## ") and "Tier 2: полная проверка" in source
+        if source.lstrip().startswith("## ") and "Инференс Tier 2" in source
     )
     assert "без градиентов" in section
     assert "camera_key_alignment.csv" in section
@@ -106,6 +121,9 @@ def test_notebook_has_separate_tier2_full_test_inference_section():
     assert "eye_net_author" not in runner
     assert "models/weights/eve/eve_eyenet_GRU.pt" in runner
     assert "weights/efficientnet_b3/best.pth" in runner
+    # Ensure Chapter 8 was cleanly moved out of video_gaze_peft_training.ipynb
+    train_src = "\n".join("".join(c.get("source", [])) for c in json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))["cells"])
+    assert "RUN_TIER2_TEST_INFERENCE" not in train_src
 
 
 def test_manual_augmentation_lab_writes_the_preset_used_by_training():

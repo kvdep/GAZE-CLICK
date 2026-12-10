@@ -200,7 +200,9 @@ def compute_aligned_screen_metrics(unique_predictions, dataset, keys_root, align
                 getattr(meta, f'eye_{row.eye}_world_{axis}_cm_{suffix}')
                 for axis in 'xyz'
             ], dtype=np.float64) * 10.0
-            prediction_angles = np.array([row.prediction_pitch_rad, row.prediction_yaw_rad], dtype=np.float64)
+            cam_p = getattr(row, 'prediction_cam_pitch_rad', row.prediction_pitch_rad)
+            cam_y = getattr(row, 'prediction_cam_yaw_rad', row.prediction_yaw_rad)
+            prediction_angles = np.array([cam_p, cam_y], dtype=np.float64)
             prediction_camera = model_angles_to_physical_camera_direction(prediction_angles)
             prediction_world = rotation.T @ prediction_camera
             screen_origin, screen_x, screen_y = _screen_plane_world(keys, key_index)
@@ -343,6 +345,7 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
             root, extractor, split='test', length=length, stride=stride,
             frame_step=frame_step, seed=seed, augmentation_configs=None,
             include_faces=True, frame_cache_capacity=frame_cache_capacity,
+            perspective_normalization=True, camera_K=CAMERA_K,
         )
         total_test_windows = len(dataset)
         windows_to_run = total_test_windows if max_windows is None else min(int(max_windows), total_test_windows)
@@ -361,6 +364,7 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
             'recordings': sorted(set(dataset.recording_ids)), 'window_length': length,
             'window_stride': stride, 'frame_step': frame_step, 'seed': seed,
             'augmentation_configs': None, 'include_faces': True,
+            'perspective_normalization': True,
             'face_landmarker_task': str(Path(mediapipe_task).resolve()),
             'face_landmarker_sha256': _sha256(mediapipe_task),
             'eye_crop_shape': [128, 128, 3], 'eye_mask_shape': [128, 128],
@@ -368,7 +372,7 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
             'st_gaze_face_input': 'float32 [-1,1], [B,T=32,V=2,C=3,H=128,W=128]',
             'models': {name: {'checkpoint': str(weights[name]), 'sha256': hashes[name]} for name in weights},
             'device': str(selected_device), 'deduplication': 'one prediction per recording/frame/camera/eye; select window position with maximum min(t,T-1-t)',
-            'gaze_direction_convention': 'model vectors follow dataset target convention; physical eye-to-screen ray is the negative model vector',
+            'gaze_direction_convention': 'model vectors follow normalized virtual camera target convention; camera-space prediction uses R_norm^T before world/screen projection',
         }
         (output_dir / 'inference_config.json').write_text(
             json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8'
@@ -385,7 +389,8 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
             'window_index', 'timestep', 'context_score', 'subject', 'take_id',
             'recording', 'frame_id', 'timestamp_sec', 'camera', 'eye', 'stream',
             'target_valid', 'target_pitch_rad', 'target_yaw_rad',
-            'prediction_pitch_rad', 'prediction_yaw_rad', 'error_deg',
+            'prediction_pitch_rad', 'prediction_yaw_rad',
+            'prediction_cam_pitch_rad', 'prediction_cam_yaw_rad', 'error_deg',
         ]
         model_streams = {
             name: prediction_paths[name].open('x', newline='', encoding='utf-8')
@@ -405,6 +410,7 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
         forward_times_ms = {name: [] for name in models}
         progress_rows = []
         start_time = time.perf_counter()
+        from .perspective_normalization import invert_pitchyaw
         try:
             for window_index in range(windows_to_run):
                 recording = dataset.recording_ids[window_index]
@@ -429,6 +435,7 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
                     faces_batch = sample['faces'].unsqueeze(0).to(selected_device)
                     target_batch = sample['targets'].to(selected_device)
                     valid_batch = sample['valid'].bool().to(selected_device)
+                    r_norms_np = sample['norm_rotations'].numpy() if 'norm_rotations' in sample else None
                     window_rows_out = {name: None for name in models}
                     for name, model in models.items():
                         if selected_device.type == 'cuda':
@@ -465,6 +472,12 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
                                     np.isfinite(sample['targets'][timestep, stream].numpy()).all()
                                 )
                                 target_pitch, target_yaw = sample['targets'][timestep, stream].tolist()
+                                pred_norm_ang = pred_np[timestep, stream]
+                                pred_cam_ang = (
+                                    invert_pitchyaw(pred_norm_ang, r_norms_np[timestep, stream])
+                                    if r_norms_np is not None
+                                    else pred_norm_ang
+                                )
                                 error = float(error_np[timestep, stream]) if is_valid else ''
                                 writers[name].writerow({
                                     'window_index': window_index,
@@ -478,8 +491,10 @@ def run_tier2_synthetic_test(project_root, output_dir, mediapipe_task, keys_root
                                     'target_valid': is_valid,
                                     'target_pitch_rad': float(target_pitch) if np.isfinite(target_pitch) else '',
                                     'target_yaw_rad': float(target_yaw) if np.isfinite(target_yaw) else '',
-                                    'prediction_pitch_rad': float(pred_np[timestep, stream, 0]),
-                                    'prediction_yaw_rad': float(pred_np[timestep, stream, 1]),
+                                    'prediction_pitch_rad': float(pred_norm_ang[0]),
+                                    'prediction_yaw_rad': float(pred_norm_ang[1]),
+                                    'prediction_cam_pitch_rad': float(pred_cam_ang[0]),
+                                    'prediction_cam_yaw_rad': float(pred_cam_ang[1]),
                                     'error_deg': error,
                                 })
                     completed_windows += 1

@@ -1084,7 +1084,7 @@ def main():
                 test_piece_rows=args.test_piece_rows,
                 smoke=args.smoke,
                 overwrite_existing=True,
-                reuse_existing_synth=True,
+                reuse_existing_synth=False,
             )
         finally:
             _close_crop_caches(crop_caches)

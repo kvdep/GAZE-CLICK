@@ -296,8 +296,6 @@ class EVESequence(Dataset):
         local=self.folder/f'{camera_name}.mp4'
         if local.is_file():
             return local
-        if self.eve_zip is None or not self.eve_zip.is_file():
-            raise FileNotFoundError(f'raw EVE video is absent; provide the EVE ZIP: {local}')
         root=next((parent for parent in self.folder.parents if parent.name=='EVE_NORMALIZED_STEREO'),None)
         if root is None:
             raise ValueError('folder must be under EVE_NORMALIZED_STEREO when reading raw video from the EVE ZIP')
@@ -305,6 +303,8 @@ class EVESequence(Dataset):
         output=self.raw_cache_dir/relative/f'{camera_name}.mp4'
         if output.is_file():
             return output
+        if self.eve_zip is None or not self.eve_zip.is_file():
+            raise FileNotFoundError(f'raw EVE video is absent; provide the EVE ZIP: {local}')
         member=(Path('eve_dataset')/relative/camera_name).as_posix()+'.mp4'
         output.parent.mkdir(parents=True,exist_ok=True)
         temporary=output.with_suffix(output.suffix+'.partial')
