@@ -431,13 +431,15 @@ class SyntheticOwnVideoDataset(Dataset):
             timestamps.append([float(row.timestamp_sec_leftcam), float(row.timestamp_sec_rightcam)])
 
         images = np.asarray(images, dtype=np.uint8)
+        if self.include_faces:
+            images = np.concatenate((images, np.asarray(faces, dtype=np.uint8)), axis=1)
         seed = self.seed + self.epoch * len(self) + int(index)
         selected = []
         if self.augmentation_configs is not None:
             images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
         images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
         result = {
-            'images': torch.from_numpy(images),
+            'images': torch.from_numpy(images[:, :4]),
             'head_angles': torch.from_numpy(np.asarray(heads, dtype=np.float32)),
             'targets': torch.from_numpy(np.asarray(targets, dtype=np.float32)),
             'valid': torch.from_numpy(np.asarray(valid, dtype=bool)),
@@ -470,8 +472,7 @@ class SyntheticOwnVideoDataset(Dataset):
             'source': 'SYNTHETIC_OWN',
         }
         if self.include_faces:
-            face_array = np.asarray(faces, dtype=np.uint8).transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
-            result['faces'] = torch.from_numpy(face_array)
+            result['faces'] = torch.from_numpy(images[:, 4:])
         if self.perspective_normalization:
             result['norm_rotations'] = torch.from_numpy(np.asarray(norm_rotations, dtype=np.float32))
         return result
@@ -654,17 +655,18 @@ class PhotoGazeDataset(Dataset):
 
         seed = self.seed + self.epoch * len(self) + int(index)
         selected = []
+        combined = np.concatenate((images, face_patch[None, None]), axis=1)
         if face_detected and self.augmentation_configs is not None:
-            images, selected = augment_eye_streams(images, self.augmentation_configs, self.max_augmentations, seed)
-        images = images.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
+            combined, selected = augment_eye_streams(combined, self.augmentation_configs, self.max_augmentations, seed)
+        combined = combined.transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0
         result = {
-            'images': torch.from_numpy(images),
+            'images': torch.from_numpy(combined[:, :2]),
             'head_angles': torch.from_numpy(head_angles.astype(np.float32)),
             'targets': torch.from_numpy(target_pair.astype(np.float32)),
             'valid': torch.full((1, 2), face_detected, dtype=torch.bool),
             'face_detection_valid': torch.tensor(face_detected, dtype=torch.bool),
             'masks': torch.from_numpy(masks[None]),
-            'faces': torch.from_numpy(face_patch[None, None].transpose(0, 1, 4, 2, 3).astype(np.float32) * (2.0 / 255.0) - 1.0),
+            'faces': torch.from_numpy(combined[:, 2:]),
             'frame_pairs': torch.zeros((1, 2), dtype=torch.int64),
             'timestamps': torch.zeros((1, 2), dtype=torch.float64),
             'augmentation_seed': seed,

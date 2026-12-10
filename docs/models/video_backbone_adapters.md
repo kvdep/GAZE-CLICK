@@ -43,23 +43,23 @@ YOLO26 — детектор с отдельной task head. В gaze-модел�
 
 Модели YOLO26 и документация установки доступны в [официальной документации Ultralytics](https://docs.ultralytics.com/models/yolo26) и [официальной инструкции установки](https://docs.ultralytics.com/quickstart). Локально используется установленный пакет `ultralytics 8.4.228`; веса лежат в `mvp/models/weights/backbones/yolo26n.pt` и `yolo26s.pt`.
 
-## 4. Структура адаптеров
+## 4. Структура адаптеров (`adapter_mode="v2"`)
 
-### Пространственный адаптер
+### Пространственный адаптер и `SpatialGridProjection`
 
-Для карты `x ∈ R^(B×C×H×W)` остаточная ветвь имеет вид:
+Предобученный backbone остаётся **100% замороженным** (`eval()`, `requires_grad=False`). Для сохранения 2D-координат радужки и век вместо одного глобального `AdaptiveAvgPool2d(1)` в `adapter_mode="v2"` применяется:
+1. Более широкий `ConvResidualAdapter2D(channels, bottleneck_channels=max(channels, 64))`:
+   `A(x) = x + W_up(GELU(DWConv3×3(GELU(GN(W_down(GN(x)))))))` с zero-init на `W_up`.
+2. [`SpatialGridProjection`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/video_backbones.py#L79-L96): `AdaptiveAvgPool2d((2, 2))` (4 квадранта × $C$) + `AdaptiveMaxPool2d(1)` ($1 \times C$) $\to$ вектор $5C \to \text{Linear}(5C, H) \to \text{LayerNorm} \to \text{GELU} \to \text{Linear}(H, 128)$.
+3. Для YOLO26 (`P3/P4/P5`) объединение 3 масштабов идёт через 2-слойный fusion MLP `Linear(384, 384) → LayerNorm → GELU → Linear(384, 128) → LayerNorm`.
 
-`A(x) = x + W_up(GELU(DWConv3×3(GELU(GN(W_down(GN(x)))))))`.
-
-`W_down` — `1×1 Conv2d C→r`; `DWConv3×3` — depthwise-свёртка; `W_up` — `1×1 Conv2d r→C`. Для ResNet-выходов используется `r=C/2`; итоговый ResNet-выход имеет `C=2048`, то есть bottleneck `r=1024`. Для P3/P4/P5 YOLO26 применяется такой же относительный размер bottleneck. Вес и bias последнего `W_up` инициализируются нулями: на старте адаптер пропускает признаки без изменения, а дальше обучается по gaze-loss.
+Режим `adapter_mode="v1"` сохранён для строгой загрузки прежних чекпоинтов в `--eval-only-run-dir`.
 
 ### Временной и frame-адаптер
 
-После выдачи 128-D признаков энкодером применяется `VideoTemporalAdapter` с `feature_dim=128`, `hidden_dim=256`, `temporal_kernel=3`. Frame-ветвь — `LayerNorm → Linear(128,256) → GELU → Linear(256,128)`. Temporal-ветвь — depthwise `Conv1d(kernel=3)` с левым padding из двух кадров и pointwise `Conv1d(128,128)`. Последний слой обеих residual-ветвей инициализируется нулём.
+После выдачи 128-D признаков энкодером применяется `VideoTemporalAdapter` с `feature_dim=128`, `hidden_dim=512` (в `v2`; `256` в `v1`), `temporal_kernel=3`. Frame-ветвь — `LayerNorm → Linear(128,512) → GELU → Linear(512,128)`. Temporal-ветвь — depthwise `Conv1d(kernel=3)` с левым causal padding и pointwise `Conv1d(128,128)`. Последний слой обеих residual-ветвей инициализируется нулём.
 
 Для ST-Gaze адаптеры стоят после выхода `eye_encoder` (`128` каналов) и `face_encoder` (`32` канала), перед авторскими ECA, spatial attention, GRU и gaze-головой. Обе исходные свёрточные ветви заморожены; временные и gaze-модули ST-Gaze обучаются.
-
-Все размеры модулей, число обучаемых параметров, формы тензоров и SHA-256 весов ноутбук выводит в `model_parameter_shapes.csv`, `model_parameter_summary.csv` и `peft_adapter_shapes.csv`.
 
 ## 5. Другие backbone-кандидаты
 
@@ -67,37 +67,32 @@ YOLO26 — детектор с отдельной task head. В gaze-модел�
 
 | Кандидат | Признак после backbone | Обработка в проекте |
 | --- | --- | --- |
-| ResNet-18/34/50/101/152 | глобальная карта последнего residual stage | spatial adapter → pooling → Linear в 128 |
-| ConvNeXt-Tiny | карта последнего feature stage | spatial adapter → pooling → Linear в 128 |
-| MobileNetV3-Large | карта последнего feature stage | spatial adapter → pooling → Linear в 128 |
-| ShuffleNetV2 x1.0 | карта `conv5` | spatial adapter → pooling → Linear в 128 |
+| ResNet-18/34/50/101/152 | глобальная карта последнего residual stage | spatial adapter → `SpatialGridProjection` (2×2 avg + max) → 128 |
+| ConvNeXt-Tiny | карта последнего feature stage | spatial adapter → `SpatialGridProjection` (2×2 avg + max) → 128 |
+| MobileNetV3-Large | карта последнего feature stage | spatial adapter → `SpatialGridProjection` (2×2 avg + max) → 128 |
+| ShuffleNetV2 x1.0 | карта `conv5` | spatial adapter → `SpatialGridProjection` (2×2 avg + max) → 128 |
 
-Предобученная часть каждого backbone заморожена и находится в `eval()`; обучаются spatial adapter, projection, temporal adapter и gaze-часть EyeNet-GRU. Вход `[-1,1]` преобразуется в `[0,1]` и нормализуется ImageNet mean/std. Официальные веса и модели описаны в [каталоге torchvision](https://docs.pytorch.org/vision/stable/models.html).
+Предобученная часть каждого backbone заморожена и находится в `eval()`; обучаются spatial adapter, projection, temporal adapter и gaze-часть EyeNet-GRU. Вход `[-1,1]` преобразуется в `[0,1]` и нормализуется ImageNet mean/std.
 
 ## 6. Проверка VRAM и скорости
 
-Скрипт `mvp/benchmarks/benchmark_video_backbones.py` для каждого кандидата исполняет полный EyeNet-GRU проход на `B=2,T=32,S=4,H=W=128`, а затем optimizer step с gaze-loss и backward. Результаты формируются кодом и сохраняются в:
-
-- `tier1_backbone_benchmark.csv` — инференс;
-- `tier1_backbone_training_benchmark.csv` — forward, backward, шаг оптимизатора и пиковая VRAM для обучения.
-
-CSV из конкретного прогона находится рядом с выходными файлами соответствующего run в `mvp/experiments/video_training_runs/`. Файл не редактируется вручную. Полный шаг обучения на датасете может расходовать дополнительную память DataLoader и MediaPipe; окончательный критерий — отсутствие OOM в обучающем run с теми же `B,T,S,H,W`.
+Скрипт `mvp/benchmarks/benchmark_video_backbones.py` для каждого кандидата исполняет полный EyeNet-GRU проход на `B=2,T=32,S=4,H=W=128`, а затем optimizer step с gaze-loss и backward. Результаты формируются кодом и сохраняются в `tier1_backbone_benchmark.csv` и `tier1_backbone_training_benchmark.csv`.
 
 ## 7. Обучение, чекпоинты и метрики
 
-Источник-микс задаёт доли optimizer steps: EVE `35%`, SYNTHETIC_OWN_VIDEO `35%`, SYNTHETIC_OWN_STILL `10%`, MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE — по `5%`. Аугментации читаются из `mvp/gaze_pipeline/augmentation_preset.json`; val/test идут без аугментаций. Фото входят в обучение и в ограниченную проверочную выборку val; test/inference использует только видео `SYNTHETIC_OWN_VIDEO`.
+Источник-микс задаёт строго равные доли optimizer steps по 4 независимым по субъектам датасетам (`DEFAULT_SOURCE_MIX`):
+- `EVE`: `25%` (`train01..train39` train, `val01..val03` val, `val04..val05` test);
+- `SYNTHETIC_OWN_VIDEO`: `25%` (`6` train / `1` val / `1` test, `seed=42`);
+- `MPIIFACEGAZE`: `25%` (subject-split 80/10/10, `seed=42`);
+- `COLUMBIAGAZE`: `25%` (subject-split 80/10/10, `seed=42`).
 
-Требование пользователя: «веса обязательно сохранять каждые реальные 15 минут независимо от текущего состояния эпохи или действий с возможностью бесшовного восстановления». Таймер установлен на 300 секунд и проверяется после каждого optimizer step. Снимок записывается на ближайшей границе optimizer step после срабатывания таймера; фактический интервал равен 300 секундам плюс длительность этого шага и записи файла. Это даёт запас относительно 900 секунд при шагах короче 600 секунд. При восстановлении учитывается настенное время от `saved_at`; если 300 секунд уже прошли, сохранённое состояние обновляется до продолжения обучения. Сохраняются atomic latest-файл и датированные снимки; в них входят модель, optimizer, RNG, позиция каждого sampler, следующая позиция source schedule и offset train CSV. По окончании эпохи пишется отдельный снимок.
+`GAZE360`, `RTGENE` и `SYNTHETIC_OWN_STILL` полностью исключены. Аугментации (`augmentation_preset.json`) применяются синхронно к кропам глаз и лиц на `train` после чтения кэша `DATA/TRAINING_CACHE`; `val` и `test` идут без аугментаций.
 
-Если FaceLandmarker не находит лицо в отдельном EVE-кадре или кадре `SYNTHETIC_OWN_VIDEO`, либо не возвращает head pose, этот кадр не обрывает запуск: eye crops, маски и pose заполняются нулями; `valid=False` ставится только двум меткам глаз соответствующей камеры. Значит, эти два выхода не входят в gaze-loss, а остальные глаза и кадры окна остаются обучаемыми. Счётчики попыток и пропусков по записям сохраняются в `eve_mediapipe_detection_summary.csv`. RNG и эти счётчики входят в resumable state EVE-записей, чтобы восстановление не сбрасывало аугментации или аудит.
+Внутри каждого источника `train` использует `SubjectBalancedStatefulSampler` (равномерный round-robin по субъектам), а `val` и `test` стратифицируются по субъектам через `_select_subject_balanced_indices`, чтобы каждая проверка Early Stopping (`--eval-every-steps 100 --early-stopping-patience 8 --early-stopping-min-steps 600 --early-stopping-val-batches 40`) и планировщик `ReduceLROnPlateau` получали несмещённую оценку по всем валидационным субъектам.
 
-Для фото-наборов MPIIFaceGaze, ColumbiaGaze, Gaze360 и RT-GENE действует отдельная обработка: если FaceLandmarker не обнаружил лицо, `PhotoGazeDataset` возвращает нулевые eye/face crops, маски и head pose, ставит `valid=False` для обоих глаз и сохраняет исходную запись и gaze target для аудита. Такой пример не участвует в gaze-loss; его ID записывается в журнал события запуска. Если лицо найдено, но pose отсутствует, загрузчик завершает работу с явной ошибкой вместо подстановки нулевого pose.
+Тестовая оценка (`evaluate_compiled_test_suite`) прогоняет все 4 отложенных тестовых набора, формирует равный срез `test_compiled_balanced.csv` (`25%` на источник, `test:COMPILED_BALANCED`), записывает SHA-256 манифест `evaluation_complete.json` (`version=2`) и публикует метрики в Google Sheets через `google_sheets_sync.py`.
 
-Ноутбук по умолчанию оценивает первые 50 последовательных batch каждого val-loader; `validation_summary.csv` сохраняет фактическое число batch и лимит. Полный test не ограничивается и содержит только видеоклипы SYNTHETIC_OWN. `validation_summary.csv` и `test_summary.csv` создаются из `evaluate()`-предсказаний и содержат mean/median/std/p95 угловой ошибки и R² компонент единичного вектора взгляда. `evaluation_scope.json` фиксирует объём val и состав test. Для экранных пикселей нужны проверенные `subject×take_id` camera keys; угловые метрики не преобразуются в экранные без этих ключей.
-
-Сырой evaluator записывает каждое вхождение кадра в окно. При `T=32`, stride `16` большинство кадров попадает в два окна, поэтому сырая метрика дважды учитывает их. `deduplicate_video_predictions.py` заново строит состав окон по SYNTHETIC_OWN metadata, сверяет число записей с числом вхождений и оставляет для каждой пары `recording×frame×stream` прогноз с максимальным `min(t, T-1-t)`. Исходный CSV не изменяется. Отдельно создаются `test_synthetic_own_video_unique_central_context.csv` и `test_synthetic_own_video_unique_central_context_summary.csv`; это метрика на уникальных кадрах, сопоставимая с протоколом Tier 2.
-
-Чекпоинт тренера сохраняет optimizer, состояние loaders/samplers, RNG и позицию CSV на safe point после optimizer step; его интервал — 300 секунд. Независимый `checkpoint_watchdog.py` по настенным часам раз в 900 секунд копирует последний полностью записанный чекпоинт в отдельный файл и пишет JSON receipt с SHA-256 и global step. Если обучение за этот интервал не завершило новый optimizer step, копия содержит последний завершённый шаг; повтор одинакового состояния допускается. Этим файлом можно продолжить обучение через `RESUME_CHECKPOINT`.
+Чекпоинт тренера и независимый `checkpoint_watchdog.py` по настенным часам раз в `900` секунд (15 реальных минут) атомарно сохраняют состояние модели, optimizer, RNG, sampler и CSV offset с SHA-256 receipt.
 
 ## 8. Карта кода
 

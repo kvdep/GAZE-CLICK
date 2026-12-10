@@ -119,3 +119,32 @@ def test_photo_face_miss_is_skipped_and_logged_by_mixed_trainer(tmp_path):
     events = (tmp_path / "logs" / "train.log").read_text(encoding="utf-8")
     assert "MediaPipe_face_miss_recordings" in events
     assert "test-photo:participant-01:0" in events
+
+
+def test_photo_gaze_augmentations_apply_to_both_eyes_and_face(tmp_path):
+    valid_path = tmp_path / "valid.jpg"
+    assert cv2.imwrite(str(valid_path), np.full((48, 64, 3), 200, dtype=np.uint8))
+    metadata = pd.DataFrame([
+        {"image": valid_path.name, "subject": "participant-01", "pitch": 0.1, "yaw": -0.2},
+    ])
+    aug_cfg = [{"name": "InvertImg", "params": {}, "enabled": True, "p": 1.0}]
+    dataset = PhotoGazeDataset(
+        name="test-photo",
+        metadata_path=metadata,
+        image_root=tmp_path,
+        image_path_column="image",
+        subject_column="subject",
+        pitch_column="pitch",
+        yaw_column="yaw",
+        extractor=OneFaceMissExtractor(),
+        split="train",
+        subject_split={"train": ["participant-01"]},
+        augmentation_configs=aug_cfg,
+        max_augmentations=1,
+    )
+    sample = dataset[0]
+    expected_val = (255 - 200) * (2.0 / 255.0) - 1.0
+    assert sample["augmentation_names"] == "InvertImg"
+    torch.testing.assert_close(sample["images"], torch.full_like(sample["images"], expected_val), atol=1e-4, rtol=0)
+    torch.testing.assert_close(sample["faces"], torch.full_like(sample["faces"], expected_val), atol=1e-4, rtol=0)
+

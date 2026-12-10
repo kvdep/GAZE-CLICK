@@ -42,17 +42,20 @@ def test_each_video_registry_model_has_three_tiers_and_a_notebook_chapter():
 
 def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
     notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
-    notebook_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
+    code_source = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell.get("cell_type") == "code"
+    )
     required_sources = {
         "EVE",
         "SYNTHETIC_OWN_VIDEO",
-        "SYNTHETIC_OWN_STILL",
         "MPIIFACEGAZE",
         "COLUMBIAGAZE",
-        "GAZE360",
-        "RTGENE",
     }
-    assert all(source in notebook_source for source in required_sources)
+    assert all(source in code_source for source in required_sources)
+    for excluded in ("GAZE360", "RTGENE", "SYNTHETIC_OWN_STILL"):
+        assert excluded not in code_source, f"Excluded source {excluded} must not appear in notebook code cells"
 
     eve_training = (PROJECT_ROOT / "mvp" / "gaze_pipeline" / "eve_video_training.py").read_text(encoding="utf-8")
     multisource = (PROJECT_ROOT / "mvp" / "gaze_pipeline" / "multisource_video_data.py").read_text(encoding="utf-8")
@@ -61,7 +64,7 @@ def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
     assert "class SyntheticOwnVideoDataset" in multisource
     assert "class PhotoGazeDataset" in multisource
     assert "def photo_gaze_angles_to_model(" in multisource
-    assert "RUN_TRAINING = False" in notebook_source
+    assert "RUN_TRAINING = False" in code_source
 
 
 def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors():
@@ -69,7 +72,7 @@ def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors(
     notebook_source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
 
     assert '"COLUMBIAGAZE": {' in notebook_source
-    assert '"RTGENE": {' in notebook_source
+    assert '"MPIIFACEGAZE": {' in notebook_source
     assert '"pitch_sign": 1.0' in notebook_source
     assert '"yaw_sign": -1.0' in notebook_source
     assert 'pitch_sign=spec["pitch_sign"]' in notebook_source
@@ -149,9 +152,7 @@ def test_notebook_exports_full_dataset_and_photo_test_inventory():
 def test_notebook_tracks_evaluation_manifest_and_sheets_sync():
     notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
-    assert "evaluated_indices=evaluated_indices" in source
-    assert "test_evaluated_window_indices.json" in source
-    assert "write_evaluation_manifest(" in source
+    assert "evaluate_compiled_test_suite(" in source
     assert "prepare_metrics(RUN_DIR)" in source
     assert "publish_metrics(RUN_DIR)" in source
     assert "PUBLISH_TO_GOOGLE_SHEETS = False" in source
@@ -168,18 +169,19 @@ def test_google_sheets_review_notebook_uses_shared_sync_module():
     assert "PUBLISH_TO_GOOGLE_SHEETS = False" in source
 
 
-def test_notebook_enables_perspective_normalization_excludes_gaze360_and_demos_ring_buffer():
+def test_notebook_enables_perspective_normalization_stratified_val_and_demos_ring_buffer():
     notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])
     assert "PERSPECTIVE_NORMALIZATION = True" in source
-    assert "EXCLUDED_PHOTO_SOURCES" in source
-    assert '"GAZE360"' in source
-    assert '"RTGENE"' in source
+    assert "_select_subject_balanced_indices" in source
+    assert "ReduceLROnPlateau" in source
+    assert 'ADAPTER_MODE = "v2"' in source
     assert "I:/Саша/ВКР/eve_dataset.zip" in source
     assert '"cross_view_placement": CROSS_VIEW_PLACEMENT' in source
     assert "interval_seconds=900" in source
     assert "StereoRingBuffer" in source
     assert "ring_buffer_specs.json" in source
     assert "dataset_crops_normalization_stats.csv" in source
+
 
 
