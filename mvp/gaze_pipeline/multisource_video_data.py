@@ -738,6 +738,9 @@ class PhotoGazeDataset(Dataset):
 
 def extract_dataset_subject_ids(dataset) -> list[str]:
     """Return one subject identifier string per dataset sample for balanced sampling."""
+    if hasattr(dataset, 'dataset') and hasattr(dataset, 'indices'):
+        parent_ids = extract_dataset_subject_ids(dataset.dataset)
+        return [parent_ids[int(i)] for i in dataset.indices]
     if hasattr(dataset, 'datasets'):
         subjects: list[str] = []
         for child in dataset.datasets:

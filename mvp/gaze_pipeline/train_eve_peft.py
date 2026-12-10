@@ -412,6 +412,8 @@ def restore_checkpoint(model, optimizer, path, architecture, rank):
 def _set_epoch_recursive(dataset, epoch: int) -> None:
     if hasattr(dataset, "set_epoch"):
         dataset.set_epoch(epoch)
+    elif hasattr(dataset, "dataset"):
+        _set_epoch_recursive(dataset.dataset, epoch)
     elif hasattr(dataset, "datasets"):
         for child in dataset.datasets:
             _set_epoch_recursive(child, epoch)
@@ -955,6 +957,7 @@ def main():
     parser.add_argument("--no-augmentations", action="store_true")
     parser.add_argument("--no-perspective-normalization", action="store_true")
     parser.add_argument("--exclude-sources", default="", help="Comma-separated dataset names to exclude (e.g. SYNTHETIC_OWN_VIDEO)")
+    parser.add_argument("--max-video-train-windows", type=int, default=0, help="Optional subject-balanced cap on video train windows per source (0 = full)")
     parser.add_argument("--publish-sheets", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Run a 1-epoch 6-step smoke pipeline check")
     args = parser.parse_args()
@@ -1121,6 +1124,18 @@ def main():
         window_length=args.length,
     )
     speed_df.to_csv(run_dir / "model_forward_speed.csv", index=False, encoding="utf-8-sig")
+
+    if args.max_video_train_windows > 0:
+        for vname in ("EVE", "SYNTHETIC_OWN_VIDEO"):
+            if vname in train_datasets and len(train_datasets[vname]) > args.max_video_train_windows:
+                full_len = len(train_datasets[vname])
+                picks = _select_subject_balanced_indices(train_datasets[vname], args.max_video_train_windows)
+                train_datasets[vname] = Subset(train_datasets[vname], picks)
+                log_event(
+                    run_dir,
+                    "train_multisource",
+                    f"subject_balanced_video_cap source={vname} full={full_len} capped={len(picks)}",
+                )
 
     train_loaders = {}
     for idx, (name, ds) in enumerate(train_datasets.items()):
