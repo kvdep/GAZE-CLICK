@@ -21,7 +21,7 @@ from torchvision.models.resnet import BasicBlock, ResNet
 from experiments.eve_geometry_audit import audit_timestamp_pairs
 from .augmentation_selection import augment_eye_streams
 from .multisource_video_data import eve_normalized_to_camera_model_target
-from .perspective_normalization import normalize_frame_perspective, rotate_pitchyaw
+from .perspective_normalization import PERSPECTIVE_NORM_VERSION, normalize_frame_perspective, rotate_pitchyaw
 from .vision import FaceFrameUnavailableError
 
 
@@ -359,7 +359,8 @@ class EVESequence(Dataset):
                     camera_frame_valid=True
                     eye_r_norms=[np.eye(3,dtype=np.float32),np.eye(3,dtype=np.float32)]
                     if self.image_source=='mediapipe_raw':
-                        disk_key=f"eve|{self.folder.parent.name}/{self.folder.name}|{camera_index}|{int(frame_id)}|p{int(self.perspective_normalization)}"
+                        norm_tag=PERSPECTIVE_NORM_VERSION if self.perspective_normalization else 'raw'
+                        disk_key=f"eve|{self.folder.parent.name}/{self.folder.name}|{camera_index}|{int(frame_id)}|p{int(self.perspective_normalization)}|{norm_tag}"
                         cached=self.crop_cache.get(disk_key) if use_crop_cache else None
                         if cached is not None:
                             camera_frame_valid=bool(cached['frame_valid'])
@@ -420,6 +421,7 @@ class EVESequence(Dataset):
                                     })
                             else:
                                 need_face=bool(self.include_faces or use_crop_cache)
+                                eye_centers=None
                                 if self.perspective_normalization:
                                     rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
                                     persp=normalize_frame_perspective(
@@ -431,28 +433,33 @@ class EVESequence(Dataset):
                                         include_face=need_face,
                                     )
                                     patches_pair=[persp['patches_rgb'][e] for e in range(2)]
+                                    masks_pair=[persp['masks_norm'][e] for e in range(2)]
                                     heads_pair=[persp['head_angles_norm'][e] for e in range(2)]
                                     eye_r_norms=[persp['R_norm'][e].astype(np.float32) for e in range(2)]
+                                    eye_centers=persp['eye_centers_cam_mm'].astype(np.float32)
                                     face_rgb=persp['face_rgb'] if need_face else None
                                 else:
                                     patches_pair=[view['patches'][e,:,:,:3] for e in range(2)]
+                                    masks_pair=[view['masks'][e] for e in range(2)]
                                     heads_pair=[view['head_angles_rad'],view['head_angles_rad']]
                                     face_rgb=view['face_patch'] if need_face else None
-                                masks_pair=[view['masks'][e] for e in range(2)]
                                 frame_images.extend(patches_pair)
                                 frame_head.extend(heads_pair)
                                 if self.include_faces:
                                     frame_faces.append(face_rgb)
                                 frame_masks.extend(masks_pair)
                                 if use_crop_cache:
-                                    self.crop_cache.put(disk_key,{
+                                    cache_entry={
                                         'patches':np.stack(patches_pair,axis=0),
                                         'face_patch':face_rgb,
                                         'masks':np.stack(masks_pair,axis=0),
                                         'head_angles':np.asarray(heads_pair,dtype=np.float32),
                                         'r_norms':np.stack(eye_r_norms,axis=0),
                                         'frame_valid':True,
-                                    })
+                                    }
+                                    if eye_centers is not None:
+                                        cache_entry['eye_centers_cam_mm']=eye_centers
+                                    self.crop_cache.put(disk_key,cache_entry)
                     else:
                         cap=caps[camera_index]
                         cap.set(cv2.CAP_PROP_POS_FRAMES,frame_id)

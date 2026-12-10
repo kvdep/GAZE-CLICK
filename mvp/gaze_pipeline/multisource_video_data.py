@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .augmentation_selection import augment_eye_streams
-from .perspective_normalization import normalize_frame_perspective, rotate_pitchyaw
+from .perspective_normalization import PERSPECTIVE_NORM_VERSION, normalize_frame_perspective, rotate_pitchyaw
 from .vision import FaceFrameUnavailableError
 
 
@@ -119,9 +119,10 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
     try:
         for frame_index in frame_indices:
             frame_index = int(frame_index)
+            norm_tag = PERSPECTIVE_NORM_VERSION if perspective_normalization else 'raw'
             cache_key = (str(cache_namespace), frame_index, bool(perspective_normalization))
             disk_key = (
-                f"{cache_namespace}|{frame_index}|p{int(bool(perspective_normalization))}|s{output_size[0]}x{output_size[1]}"
+                f"{cache_namespace}|{frame_index}|p{int(bool(perspective_normalization))}|s{output_size[0]}x{output_size[1]}|{norm_tag}"
                 if crop_cache is not None and cache_namespace is not None
                 else None
             )
@@ -182,8 +183,10 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
                         )
                         processed = dict(processed)
                         processed['norm_patches'] = persp['patches_rgb']
+                        processed['norm_masks'] = persp['masks_norm']
                         processed['norm_head_angles'] = persp['head_angles_norm']
                         processed['R_norm'] = persp['R_norm'].astype(np.float32)
+                        processed['eye_centers_cam_mm'] = persp['eye_centers_cam_mm'].astype(np.float32)
                         if need_face:
                             processed['norm_face_patch'] = persp['face_rgb']
                 except FaceFrameUnavailableError:
@@ -196,27 +199,33 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
                 if disk_key is not None:
                     if perspective_normalization and processed.get('_frame_valid', True):
                         c_patches = processed['norm_patches']
+                        c_masks = processed['norm_masks']
                         c_heads = processed['norm_head_angles']
                         c_r = processed['R_norm']
                         c_face = processed['norm_face_patch']
                     elif perspective_normalization:
                         c_patches = processed['patches'][..., :3]
+                        c_masks = processed['masks']
                         c_heads = processed['norm_head_angles']
                         c_r = processed['R_norm']
                         c_face = processed['norm_face_patch']
                     else:
                         c_patches = processed['patches'][..., :3]
+                        c_masks = processed['masks']
                         c_heads = np.broadcast_to(processed['head_angles_rad'], (2, 2)).copy()
                         c_r = np.broadcast_to(np.eye(3, dtype=np.float32), (2, 3, 3)).copy()
                         c_face = processed['face_patch']
-                    crop_cache.put(disk_key, {
+                    cache_entry = {
                         'patches': c_patches,
                         'face_patch': c_face,
-                        'masks': processed['masks'],
+                        'masks': c_masks,
                         'head_angles': c_heads,
                         'r_norms': c_r,
                         'frame_valid': bool(processed.get('_frame_valid', True)),
-                    })
+                    }
+                    if 'eye_centers_cam_mm' in processed:
+                        cache_entry['eye_centers_cam_mm'] = processed['eye_centers_cam_mm']
+                    crop_cache.put(disk_key, cache_entry)
 
             if frame_cache is not None and cache_capacity > 0:
                 frame_cache[cache_key] = processed
@@ -227,14 +236,16 @@ def _read_clip(cap, frame_indices, extractor, with_faces, frame_cache=None,
                 patches.append(processed['norm_patches'])
                 heads.append(processed['norm_head_angles'])
                 r_norms.append(processed['R_norm'])
+                masks.append(processed['norm_masks'])
             elif perspective_normalization:
                 patches.append(processed['patches'][..., :3])
                 heads.append(processed['norm_head_angles'])
                 r_norms.append(processed['R_norm'])
+                masks.append(processed['masks'])
             else:
                 patches.append(processed['patches'][..., :3])
                 heads.append(processed['head_angles_rad'])
-            masks.append(processed['masks'])
+                masks.append(processed['masks'])
             frame_validity.append(bool(processed.get('_frame_valid', True)))
             if with_faces:
                 if perspective_normalization and 'norm_face_patch' in processed:
@@ -486,7 +497,7 @@ class PhotoGazeDataset(Dataset):
                  subject_path_column=None, subject_split=None, augmentation_configs=None,
                  max_augmentations=2, max_abs_pitch=np.pi / 2, max_abs_yaw=np.pi / 2,
                  pitch_sign=1.0, yaw_sign=1.0, perspective_normalization=False, camera_K=None,
-                 camera_K_resolver=None, crop_cache=None):
+                 camera_K_resolver=None, crop_cache=None, target_3d_columns=None):
         self.name = str(name)
         self.image_root = Path(image_root)
         self.image_path_column = image_path_column
@@ -502,6 +513,9 @@ class PhotoGazeDataset(Dataset):
         self.camera_K = None if camera_K is None else np.asarray(camera_K, dtype=np.float64)
         self.camera_K_resolver = camera_K_resolver
         self.crop_cache = crop_cache
+        self.target_3d_columns = tuple(target_3d_columns) if target_3d_columns is not None else None
+        if self.target_3d_columns is not None and len(self.target_3d_columns) != 3:
+            raise ValueError('target_3d_columns must be a 3-tuple of (x_mm, y_mm, z_mm) column names')
         if self.pitch_sign not in (-1.0, 1.0) or self.yaw_sign not in (-1.0, 1.0):
             raise ValueError('pitch_sign and yaw_sign must each be either -1.0 or 1.0')
         if isinstance(metadata_path, pd.DataFrame):
@@ -510,6 +524,8 @@ class PhotoGazeDataset(Dataset):
             path = Path(metadata_path)
             data = pd.read_csv(path) if path.suffix.lower() == '.csv' else pd.read_parquet(path)
         required = {image_path_column, subject_column, pitch_column, yaw_column}
+        if self.target_3d_columns is not None:
+            required.update(self.target_3d_columns)
         missing = sorted(required - set(data.columns))
         if missing:
             raise ValueError(f'{self.name} metadata lacks required fields: {missing}')
@@ -558,6 +574,28 @@ class PhotoGazeDataset(Dataset):
             return self.image_root / str(row[self.subject_path_column]) / relative
         return self.image_root / relative
 
+    def _per_eye_camera_target(self, row, eye_anchor_cam_mm: np.ndarray | None, fallback_target: np.ndarray) -> np.ndarray:
+        """Compute exact per-eye 3D reverse-ray (pitch, yaw) when 3D target coords exist.
+
+        Why: datasets like MPIIFaceGaze annotate a single face-center-to-target vector, which
+        introduces ~3.5 deg horizontal parallax per eye at 50 cm; using (eye_anchor - target_3d)
+        removes that parallax without dataset-specific hardcoding.
+        """
+        if self.target_3d_columns is None or eye_anchor_cam_mm is None:
+            return fallback_target
+        tgt = np.array([float(row[c]) for c in self.target_3d_columns], dtype=np.float64)
+        anc = np.asarray(eye_anchor_cam_mm, dtype=np.float64).reshape(3)
+        if not (np.isfinite(tgt).all() and np.isfinite(anc).all()):
+            return fallback_target
+        rev = anc - tgt
+        norm = float(np.linalg.norm(rev))
+        if norm < 1e-6:
+            return fallback_target
+        unit = rev / norm
+        pitch = float(np.arcsin(np.clip(unit[1], -1.0, 1.0)))
+        yaw = float(np.arctan2(unit[0], unit[2]))
+        return np.array([pitch, yaw], dtype=np.float32)
+
     def __getitem__(self, index):
         row = self.rows.iloc[int(index)]
         path = Path(row['_resolved_image_path'])
@@ -570,8 +608,9 @@ class PhotoGazeDataset(Dataset):
         )
         size = getattr(self.extractor, 'size', (128, 128))
         out_size = (int(size), int(size)) if np.isscalar(size) else (int(size[0]), int(size[1]))
+        norm_tag = PERSPECTIVE_NORM_VERSION if self.perspective_normalization else 'raw'
         disk_key = (
-            f"{self.name}|{path.as_posix()}|p{int(bool(self.perspective_normalization))}|s{out_size[0]}x{out_size[1]}"
+            f"{self.name}|{path.as_posix()}|p{int(bool(self.perspective_normalization))}|s{out_size[0]}x{out_size[1]}|{norm_tag}"
             if self.crop_cache is not None
             else None
         )
@@ -583,9 +622,17 @@ class PhotoGazeDataset(Dataset):
             head_angles = cached['head_angles'][None]
             norm_rotations = cached['r_norms'].astype(np.float32)[None]
             masks = cached['masks']
+            eye_centers = cached.get('eye_centers_cam_mm')
             if face_detected and self.perspective_normalization:
                 target_pair = np.stack([
-                    rotate_pitchyaw(target, cached['r_norms'][eye_idx])
+                    rotate_pitchyaw(
+                        self._per_eye_camera_target(
+                            row,
+                            None if eye_centers is None else eye_centers[eye_idx],
+                            target,
+                        ),
+                        cached['r_norms'][eye_idx],
+                    )
                     for eye_idx in range(2)
                 ], axis=0)[None]
             else:
@@ -612,6 +659,7 @@ class PhotoGazeDataset(Dataset):
 
             norm_rotations = np.broadcast_to(np.eye(3, dtype=np.float32), (1, 2, 3, 3)).copy()
             masks = processed['masks']
+            eye_centers = None
             if face_detected and self.perspective_normalization:
                 if processed.get('head_rotation_cv') is None:
                     raise ValueError(f'MediaPipe returned no rotation matrix for {self.name} image: {path}')
@@ -630,11 +678,16 @@ class PhotoGazeDataset(Dataset):
                     include_face=True,
                 )
                 images = persp['patches_rgb'][None]
+                masks = persp['masks_norm']
                 face_patch = persp['face_rgb']
                 head_angles = persp['head_angles_norm'][None]
                 norm_rotations = persp['R_norm'].astype(np.float32)[None]
+                eye_centers = persp['eye_centers_cam_mm'].astype(np.float32)
                 target_pair = np.stack([
-                    rotate_pitchyaw(target, persp['R_norm'][eye_idx])
+                    rotate_pitchyaw(
+                        self._per_eye_camera_target(row, eye_centers[eye_idx], target),
+                        persp['R_norm'][eye_idx],
+                    )
                     for eye_idx in range(2)
                 ], axis=0)[None]
             else:
@@ -644,14 +697,17 @@ class PhotoGazeDataset(Dataset):
                 target_pair = np.broadcast_to(target, (1, 2, 2)).copy()
 
             if disk_key is not None:
-                self.crop_cache.put(disk_key, {
+                cache_entry = {
                     'patches': images[0],
                     'face_patch': face_patch,
                     'masks': masks,
                     'head_angles': head_angles[0],
                     'r_norms': norm_rotations[0],
                     'frame_valid': face_detected,
-                })
+                }
+                if eye_centers is not None:
+                    cache_entry['eye_centers_cam_mm'] = eye_centers
+                self.crop_cache.put(disk_key, cache_entry)
 
         seed = self.seed + self.epoch * len(self) + int(index)
         selected = []

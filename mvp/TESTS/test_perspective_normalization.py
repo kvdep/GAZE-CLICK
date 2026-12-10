@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+import cv2
 import h5py
 import numpy as np
 import pytest
@@ -8,7 +9,10 @@ import pytest
 MVP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MVP))
 
+from gaze_pipeline import perspective_normalization as pn
 from gaze_pipeline.perspective_normalization import (
+    PERSPECTIVE_NORM_VERSION,
+    camera_K_from_exif,
     compute_perspective_transform,
     estimate_3d_eye_center_from_landmarks,
     estimate_camera_K,
@@ -16,6 +20,7 @@ from gaze_pipeline.perspective_normalization import (
     normalize_frame_perspective,
     rotate_pitchyaw,
 )
+from gaze_pipeline.vision import CONTOURS, IRIS
 
 
 def _rotx(a):
@@ -31,6 +36,26 @@ def _roty(a):
 def _rotz(a):
     c, s = np.cos(a), np.sin(a)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _make_synthetic_landmarks(left_xy=(690.0, 355.0), right_xy=(590.0, 355.0), face_y_offset=35.0):
+    landmarks = np.zeros((478, 2), dtype=np.float64)
+    center = 0.5 * (np.asarray(left_xy) + np.asarray(right_xy))
+    landmarks[:, 0] = center[0]
+    landmarks[:, 1] = center[1] + face_y_offset
+    theta = np.linspace(0.0, 2.0 * np.pi, len(CONTOURS["left"]), endpoint=False)
+    for side, (cx, cy) in (("left", left_xy), ("right", right_xy)):
+        for idx, ang in zip(CONTOURS[side], theta):
+            landmarks[idx] = [cx + 12.0 * np.cos(ang), cy + 5.0 * np.sin(ang)]
+    # Deliberately shift moving iris off contour center to prove rigid contour anchoring ignores iris motion.
+    landmarks[IRIS["left"]] = [left_xy[0] + 9.0, left_xy[1] - 4.0]
+    landmarks[IRIS["right"]] = [right_xy[0] + 9.0, right_xy[1] - 4.0]
+    return landmarks
+
+
+def test_no_artificial_cornea_shift_constant_or_argument():
+    assert not hasattr(pn, "DEFAULT_CORNEA_TO_EYEBALL_MM")
+    assert isinstance(PERSPECTIVE_NORM_VERSION, str) and len(PERSPECTIVE_NORM_VERSION) > 0
 
 
 def test_perspective_transform_produces_proper_orthonormal_frame_and_roundtrips_angles():
@@ -54,6 +79,32 @@ def test_perspective_transform_produces_proper_orthonormal_frame_and_roundtrips_
     np.testing.assert_allclose(restored, raw_angles, atol=1e-5)
 
 
+def test_rigid_contour_anchor_ignores_iris_motion_and_corrects_yaw_foreshortening():
+    K = estimate_camera_K(1280, 720, focal_length_px=1000.0)
+    z_true = 630.0
+    ipd_mm = 63.0
+
+    # Project two 3D eyes turned by 30 deg yaw at exact depth z_true.
+    R_head = _roty(np.deg2rad(30.0))
+    eye_mid_3d = np.array([0.0, 0.0, z_true], dtype=np.float64)
+    eye_l_3d = eye_mid_3d + 0.5 * ipd_mm * R_head[:, 0]
+    eye_r_3d = eye_mid_3d - 0.5 * ipd_mm * R_head[:, 0]
+    uv_l = (K @ eye_l_3d)[:2] / eye_l_3d[2]
+    uv_r = (K @ eye_r_3d)[:2] / eye_r_3d[2]
+
+    lm_a = _make_synthetic_landmarks(left_xy=uv_l, right_xy=uv_r)
+    lm_b = lm_a.copy()
+    lm_b[IRIS["left"]] += [20.0, -10.0]
+    lm_b[IRIS["right"]] -= [15.0, 8.0]
+
+    center_a = estimate_3d_eye_center_from_landmarks(lm_a, K, "left", head_rotation_cv=R_head, ipd_mm=ipd_mm)
+    center_b = estimate_3d_eye_center_from_landmarks(lm_b, K, "left", head_rotation_cv=R_head, ipd_mm=ipd_mm)
+    # Moving iris must produce zero change in estimated rigid eye-socket anchor.
+    np.testing.assert_allclose(center_a, center_b, atol=1e-9)
+    # Foreshortening-corrected depth matches true 3D depth within 2% even at 30 deg head turn.
+    assert abs(center_a[2] - z_true) < 12.0
+
+
 def test_compute_perspective_transform_matches_eve_saved_normalization_matrices():
     eve_h5 = MVP.parent / "DATA/EVE_NORMALIZED_STEREO/train01/step007_image_MIT-i2277207572/webcam_l.h5"
     if not eve_h5.is_file():
@@ -66,7 +117,6 @@ def test_compute_perspective_transform_matches_eve_saved_normalization_matrices(
         R_eve = handle["left_R"]["data"][0].astype(np.float64)
         rvec = handle["head_rvec"]["data"][0].astype(np.float64)
 
-    import cv2
     R_head, _ = cv2.Rodrigues(rvec)
     tf = compute_perspective_transform(
         K, o_left, R_head,
@@ -76,21 +126,38 @@ def test_compute_perspective_transform_matches_eve_saved_normalization_matrices(
     np.testing.assert_allclose(tf["W"], W_eve, atol=1e-4)
 
 
-def test_normalize_frame_perspective_from_synthetic_landmarks():
+def test_normalize_frame_perspective_warps_masks_and_centers_face_on_centroid():
     image = np.full((720, 1280, 3), 127, dtype=np.uint8)
-    landmarks = np.zeros((478, 2), dtype=np.float64)
-    landmarks[468] = [590.0, 355.0]
-    landmarks[473] = [690.0, 355.0]
-    landmarks[33:49] = [590.0, 355.0]
-    landmarks[362:378] = [690.0, 355.0]
+    landmarks = _make_synthetic_landmarks(left_xy=(690.0, 355.0), right_xy=(590.0, 355.0), face_y_offset=40.0)
     K = estimate_camera_K(1280, 720, focal_length_px=1000.0)
     R_head = _rotz(0.1)
 
-    center_l = estimate_3d_eye_center_from_landmarks(landmarks, K, "left", head_rotation_cv=R_head)
-    assert 600.0 < center_l[2] < 660.0
-
     out = normalize_frame_perspective(image, landmarks, R_head, camera_K=K, include_face=True)
     assert out["patches_rgb"].shape == (2, 128, 128, 3)
+    assert out["masks_norm"].shape == (2, 128, 128)
     assert out["face_rgb"].shape == (128, 128, 3)
     assert out["R_norm"].shape == (2, 3, 3)
     assert out["head_angles_norm"].shape == (2, 2)
+    # Warped eye mask must be centered around the 128x128 crop center (64, 64).
+    for eye_idx in range(2):
+        ys, xs = np.nonzero(out["masks_norm"][eye_idx] > 0)
+        assert len(xs) > 50
+        assert abs(float(xs.mean()) - 64.0) < 3.0
+        assert abs(float(ys.mean()) - 64.0) < 3.0
+    # Face anchor lies below the eye line (larger +y in OpenCV camera frame).
+    eye_mid_y = float(out["eye_centers_cam_mm"][:, 1].mean())
+    assert float(out["face_center_cam_mm"][1]) > eye_mid_y + 10.0
+
+
+def test_camera_K_from_exif_reads_columbia_gaze_telephoto_intrinsics():
+    col_dir = MVP.parent / "DATA/columbia_gaze"
+    if not col_dir.is_dir():
+        pytest.skip("ColumbiaGaze directory not available")
+    sample_jpg = next(col_dir.rglob("*.jpg"), None)
+    if sample_jpg is None:
+        pytest.skip("No ColumbiaGaze JPEG found")
+    K = camera_K_from_exif(sample_jpg, 5184, 3456)
+    assert K is not None
+    assert K.shape == (3, 3)
+    assert 15000.0 < K[0, 0] < 25000.0
+    assert 15000.0 < K[1, 1] < 25000.0

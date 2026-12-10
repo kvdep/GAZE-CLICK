@@ -33,7 +33,7 @@ from .multisource_video_data import (
     deterministic_subject_splits,
     extract_dataset_subject_ids,
 )
-from .perspective_normalization import estimate_camera_K
+from .perspective_normalization import camera_K_from_exif, estimate_camera_K
 from .training_checkpoint import (
     StatefulRandomSampler,
     SubjectBalancedStatefulSampler,
@@ -461,7 +461,12 @@ def build_compiled_datasets(
     def resolve_mpii_k(row, width, height):
         return mpii_cam_k.get(str(row["subject"]), estimate_camera_K(width, height))
 
-    def resolve_estimated_k(row, width, height):
+    def resolve_exif_or_estimated_k(row, width, height):
+        img_path = row.get("_resolved_image_path")
+        if img_path:
+            exif_k = camera_K_from_exif(img_path, width, height)
+            if exif_k is not None:
+                return exif_k
         return estimate_camera_K(width, height)
 
     photo_specs = {
@@ -476,6 +481,7 @@ def build_compiled_datasets(
             "pitch_sign": 1.0,
             "yaw_sign": 1.0,
             "camera_K_resolver": resolve_mpii_k,
+            "target_3d_columns": ("gaze_target_x_mm", "gaze_target_y_mm", "gaze_target_z_mm"),
         },
         "COLUMBIAGAZE": {
             "metadata": data_root / "columbia_gaze/processed/columbia_gaze_full.parquet",
@@ -487,7 +493,8 @@ def build_compiled_datasets(
             "yaw_column": "gaze_yaw_rad",
             "pitch_sign": 1.0,
             "yaw_sign": -1.0,
-            "camera_K_resolver": resolve_estimated_k,
+            "camera_K_resolver": resolve_exif_or_estimated_k,
+            "target_3d_columns": None,
         },
     }
 
@@ -520,6 +527,7 @@ def build_compiled_datasets(
                 perspective_normalization=perspective_normalization,
                 camera_K_resolver=spec["camera_K_resolver"],
                 crop_cache=photo_cache,
+                target_3d_columns=spec["target_3d_columns"],
             )
 
     left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])

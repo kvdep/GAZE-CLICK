@@ -81,6 +81,12 @@ def _pack_crop(sample: dict[str, object]) -> bytes:
         + face.tobytes()
         + masks.tobytes()
     )
+    eye_centers = sample.get("eye_centers_cam_mm")
+    if eye_centers is not None:
+        centers_arr = np.ascontiguousarray(eye_centers, dtype=np.float32)
+        if centers_arr.shape != (2, 3):
+            raise ValueError(f"Expected eye_centers_cam_mm shape (2, 3), got {centers_arr.shape}")
+        raw += centers_arr.tobytes()
     return zlib.compress(raw, level=1)
 
 
@@ -101,8 +107,9 @@ def _unpack_crop(blob: bytes) -> dict[str, object]:
     offset += n_face
     n_masks = 2 * height * width
     masks = np.frombuffer(raw, dtype=np.uint8, count=n_masks, offset=offset).reshape(2, height, width).copy()
+    offset += n_masks
 
-    return {
+    out: dict[str, object] = {
         "frame_valid": bool(valid),
         "head_angles": head,
         "r_norms": r_norms,
@@ -110,3 +117,8 @@ def _unpack_crop(blob: bytes) -> dict[str, object]:
         "face_patch": face,
         "masks": masks,
     }
+    if len(raw) - offset >= 6 * 4:
+        out["eye_centers_cam_mm"] = (
+            np.frombuffer(raw, dtype=np.float32, count=6, offset=offset).reshape(2, 3).copy()
+        )
+    return out

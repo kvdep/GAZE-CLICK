@@ -41,11 +41,12 @@
 
 | Путь | Назначение |
 | --- | --- |
-| `D:\ПРОФ\ВУЗ\ВКР\mvp\gaze_pipeline\` | Основные модули препроцессинга, моделей ([`video_model_zoo.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/video_model_zoo.py)), нормализации $W$, `CrossViewFusionAdapter`, `StereoRingBuffer`, обучения и синхронизации |
+| `D:\ПРОФ\ВУЗ\ВКР\mvp\gaze_pipeline\` | Основные модули препроцессинга, моделей ([`video_model_zoo.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/video_model_zoo.py)), нормализации $W$ (`v2_rigid_contour_foreshort`), `CrossViewFusionAdapter`, `StereoRingBuffer`, агностического инференса ([`agnostic_inference.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/agnostic_inference.py), `inference_adapters/`), обучения и синхронизации |
 | `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\prepare_data\` | Ноутбуки подготовки данных и аугментаций (`face_and_eye_crops_pipeline.ipynb`, `gaze_input_pipeline.ipynb`, `temporal_eye_occlusion.ipynb`, `head_pose_coordinate_review.ipynb`, `aug/`) |
-| `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\training\` | Обучение и абляции (`video_gaze_peft_training.ipynb`, `cross_view_fusion_adapter_experiments.ipynb`, `checkpoint_resume_review.ipynb`, `gpu_training_capacity_review.ipynb`, `head_pose_training_audit.ipynb`) |
-| `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\inference\` | Инференс в реальном времени (`realtime_ring_buffer_inference.ipynb`) |
+| `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\training\` | Обучение и спецификации (`video_gaze_peft_training.ipynb`, `model_architectures_and_dataflow_review.ipynb`, `cross_view_fusion_adapter_experiments.ipynb`, `checkpoint_resume_review.ipynb`, `gpu_training_capacity_review.ipynb`, `head_pose_training_audit.ipynb`) |
+| `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\inference\` | Инференс в реальном времени (`agnostic_gaze_inference_pipeline.ipynb`, `realtime_ring_buffer_inference.ipynb`) |
 | `D:\ПРОФ\ВУЗ\ВКР\mvp\notebooks\metric_scoring\` | Скоринг и синхронизация лидерборда (`google_sheets_automatic_update_review.ipynb`, `tier2_normalization_review.ipynb`) |
+| `D:\ПРОФ\ВУЗ\ВКР\mvp\docs\training\EXPERIMENT_PLAN.md` | Полный план экспериментов: все схемы смешивания датасетов (`0 / A / B / C`), модели, тиры, адаптеры, пороги качества и порядок запуска |
 | `D:\ПРОФ\ВУЗ\ВКР\DATA\eve\eve_data_audit.ipynb` | Аудит синхронизации стереопар и меток EVE (архив `I:\Саша\ВКР\eve_dataset.zip`) |
 | `D:\ПРОФ\ВУЗ\ВКР\DATA\rtgene\rtgene_data_analysis.ipynb` | EDA RT-GENE на 15 субъектах и обоснование исключения ([`UNUSABLE_README.md`](file:///D:/ПРОФ/ВУЗ/ВКР/DATA/rtgene/UNUSABLE_README.md)) |
 | `D:\ПРОФ\ВУЗ\ВКР\mvp\TESTS\` | Юнит- и интеграционные тесты (`pytest -q D:\ПРОФ\ВУЗ\ВКР\mvp\TESTS`) |
@@ -66,21 +67,26 @@
 - **Tier 2** — готовые авторские gaze-веса модели с PEFT/LoRA (`rank=32`) и опциональным `CrossViewFusionAdapter`.
 - **Единый тренер (`SUPPORTED_VIDEO_MODELS`):** `EyeNet-GRU` (T0/1/2), `ST-Gaze` (T0/1/2), `HDU_CS / EVE_SCPT` (T0/1/2), `ST-Gaze + SCPT` (T0/1/2), `EyeTAG` (T0/1), `DGAGaze` (T0/1), `STAGE` (T0/1). Обязательные чекпоинты каждые `900` секунд (15 реальных минут) независимо от состояния эпохи.
 
+### Агностический инференс и Black-Box адаптеры
+- [`AgnosticGazePipeline`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/agnostic_inference.py) не содержит ни одного импорта или ветвления под конкретную модель (проверяется AST-тестом [`test_agnostic_inference.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/TESTS/test_agnostic_inference.py)).
+- Модель подключается исключительно через kwarg `adapter_path` (путь к отдельному `.py` файлу в `mvp/gaze_pipeline/inference_adapters/`), реализующему `create_adapter(**kwargs) -> GazeInferenceAdapter` (`buffer_spec` + `predict_buffer`).
+
 ### Cross-View Fusion Adapter ($S=4$)
 - Реализован в [`cross_view_adapter.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/cross_view_adapter.py) и интегрирован во все 7 моделей [`video_model_zoo.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/video_model_zoo.py), включая `EyeNet` и `ST-Gaze`.
 - Режимы расположения (`cross_view_placement`): `"none"`, `"before_temporal"`, `"after_temporal"`, `"after_gru"`, `"before_and_after_gru"`; размерности `cross_view_adapter_dim` $\in \{16, 32, 64, 128\}$; тип слияния `mlp` или `attention`.
 - На шаге $0$ выход тождественен базовой модели (`zero-init` выходной проекции), а монокулярные входы ($S=2$) проходят без модификации.
 
 ### Активный состав датасетов и конвенции координат
-- **Обучение / валидация / тест (строго 4 независимых по субъектам источника, равные доли 25% / 25% / 25% / 25%):**
+- **Обучение / валидация / тест (строго 4 независимых по субъектам источника; схемы смешивания `0 / A / B / C` описаны в `mvp/docs/training/EXPERIMENT_PLAN.md`):**
   - `EVE` (`train01..train39` $\to$ train, `val01..val03` $\to$ val, `val04..val05` $\to$ test; сырые видео веб-камер с `I:\Саша\ВКР\eve_dataset.zip`);
   - `SYNTHETIC_OWN_VIDEO` (`6` train / `1` val / `1` test, `seed=42`);
-  - `MPIIFACEGAZE` (subject-split 80/10/10, `seed=42`);
-  - `COLUMBIAGAZE` (subject-split 80/10/10, `seed=42`).
+  - `MPIIFACEGAZE` (subject-split 80/10/10, `seed=42`, per-eye 3D target `eye_anchor - gaze_target_3d` через `target_3d_columns`);
+  - `COLUMBIAGAZE` (subject-split 80/10/10, `seed=42`, EXIF-оптика через `camera_K_from_exif`).
 - **Исключённые датасеты:** `SYNTHETIC_OWN_STILL` (убран полностью), `Gaze360` (~2 м до камеры), `RT-GENE` (inpainting очков + 224×224), `KatrychukVOG`, `LPW`, `SynthesEyes`, `MetaHumanGaze`.
-- **Перспективная нормализация $W$:** `PERSPECTIVE_NORMALIZATION = True` ([`perspective_normalization.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/perspective_normalization.py)) выравнивает изображение, позу головы и целевой вектор взгляда на всех источниках и на инференсе в реальном времени.
+- **Перспективная нормализация $W$ (`v2_rigid_contour_foreshort`):** [`perspective_normalization.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/perspective_normalization.py) использует жёсткий центроид контура глазницы `CONTOURS[side].mean(0)` (без искусственных сдвигов и без привязки к подвижной радужке), точную пинхол-глубину с учётом поворота головы (`R_head[:, 0]`), центроид всех 478 лендмарков для лица и попиксельно выровненные маски `masks_norm`. Инвариант Tier 2 zero-shot на EVE охраняется тестом [`test_tier2_zeroshot_parity.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/TESTS/test_tier2_zeroshot_parity.py).
 - **GT-координаты глаз:** `eye_centers_world_mm` не подаются в нейросеть; на инференсе используется только безмодельная стерео-триангуляция ([`geometry.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/geometry.py)).
 - **Знаки фото-наборов (`photo_pitch_signs` / `photo_yaw_signs`):** `MPIIFACEGAZE: pitch +1.0, yaw +1.0`, `COLUMBIAGAZE: pitch +1.0, yaw -1.0`.
-- **Кэш кропов (только на `D:`):** [`crop_cache.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/crop_cache.py) (`D:\ПРОФ\ВУЗ\ВКР\DATA\TRAINING_CACHE`) кэширует пре-аугментационные кропы MediaPipe/$W$ для быстрого обучения без повторного декодирования H.264.
-- **Баланс субъектов, `ReduceLROnPlateau` и Early Stopping:** `train` использует [`SubjectBalancedStatefulSampler`](file:///D:/%D0%9F%D0%A0%D0%9E%D0%A4/%D0%92%D0%A3%D0%97/%D0%92%D0%9A%D0%A0/mvp/gaze_pipeline/training_checkpoint.py#L84), `val` и `test` стратифицируются по субъектам через `_select_subject_balanced_indices`; `ReduceLROnPlateau` и Early Stopping (`--steps 6000 --early-stopping-patience 8 --early-stopping-min-steps 600`) восстанавливают `best_model.pt`.
+- **Кэш кропов (только на `D:`):** [`crop_cache.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/crop_cache.py) (`D:\ПРОФ\ВУЗ\ВКР\DATA\TRAINING_CACHE`) кэширует пре-аугментационные кропы MediaPipe/$W$ с версионированием ключа `PERSPECTIVE_NORM_VERSION` и хранением `eye_centers_cam_mm`.
+- **Баланс субъектов, `ReduceLROnPlateau` и Early Stopping:** `train` использует [`SubjectBalancedStatefulSampler`](file:///D:/%D0%9F%D0%A0%D0%9E%D0%A4/%D0%92%D0%A3%D0%97/%D0%92%D0%9A%D0%A0/mvp/gaze_pipeline/training_checkpoint.py#L84), `val` и `test` стратифицируются по субъектам через `_select_subject_balanced_indices`; `ReduceLROnPlateau` и Early Stopping восстанавливают `best_model.pt`.
 - **Угол $\kappa$:** модели предсказывают визуальную ось взгляда. Прибавление некалиброванного $\kappa$ в обучение запрещено; персональная поправка $\kappa$ применяется только после калибровки ([`calibration.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/calibration.py)).
+- **Структура всех `.ipynb`:** каждый ревью-ноутбук начинается с чёткого `## Оглавление` в первой ячейке и строится строго сверху вниз (top-down) без разброса связанных тем.

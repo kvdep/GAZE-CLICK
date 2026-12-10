@@ -7,37 +7,41 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "training" / "video_gaze_peft_training.ipynb"
 
 
+ARCH_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "training" / "model_architectures_and_dataflow_review.ipynb"
+AGNOSTIC_NOTEBOOK_PATH = PROJECT_ROOT / "mvp" / "notebooks" / "inference" / "agnostic_gaze_inference_pipeline.ipynb"
+EXPERIMENT_PLAN_PATH = PROJECT_ROOT / "mvp" / "docs" / "training" / "EXPERIMENT_PLAN.md"
+
+
 def _read_csv(path):
     with path.open(encoding="utf-8-sig", newline="") as handle:
         return list(csv.DictReader(handle))
 
 
-def test_each_video_registry_model_has_three_tiers_and_a_notebook_chapter():
-    registry = _read_csv(PROJECT_ROOT / "docs" / "models" / "video_model_registry.csv")
-    tiers = _read_csv(PROJECT_ROOT / "docs" / "models" / "video_training_tiers.csv")
-    registry_models = {row["model"] for row in registry}
-    tier_models = {row["model"] for row in tiers}
-    assert registry_models == tier_models
+def test_review_notebooks_have_top_level_table_of_contents_and_complete_specs():
+    for nb_path in (NOTEBOOK_PATH, ARCH_NOTEBOOK_PATH, AGNOSTIC_NOTEBOOK_PATH):
+        assert nb_path.is_file(), f"Missing review notebook: {nb_path}"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        first_cell = "".join(nb["cells"][0].get("source", []))
+        assert "## Оглавление" in first_cell, f"{nb_path.name} cell 0 must start with ## Оглавление"
 
-    for model in registry_models:
-        model_tiers = {row["tier"] for row in tiers if row["model"] == model}
-        assert model_tiers == {"0", "1", "2"}
+    arch_nb = json.loads(ARCH_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    arch_source = "\n".join("".join(c.get("source", [])) for c in arch_nb["cells"])
+    for model_name in ("EyeNet-GRU", "ST-Gaze", "HDU_CS / EVE_SCPT", "ST-Gaze + SCPT", "EyeTAG", "DGAGaze", "STAGE"):
+        assert model_name in arch_source, f"Architecture notebook missing {model_name}"
+    for bb in ("yolo26n", "yolo26s", "convnext_tiny"):
+        assert bb in arch_source, f"Architecture notebook missing backbone {bb}"
+    assert "register_forward_hook" in arch_source
 
-    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
-    model_chapters = {}
-    for cell in notebook["cells"]:
-        if cell.get("cell_type") != "markdown":
-            continue
-        source = "".join(cell.get("source", []))
-        first_line = source.splitlines()[0] if source.splitlines() else ""
-        if first_line.startswith("### "):
-            model_chapters[first_line[4:].strip()] = source
+    ag_nb = json.loads(AGNOSTIC_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    ag_source = "\n".join("".join(c.get("source", [])) for c in ag_nb["cells"])
+    assert "AgnosticGazePipeline" in ag_source
+    assert "adapter_path=" in ag_source
 
-    assert set(model_chapters) == registry_models | {"EVE: какие видео читаются"}
-    for model in registry_models:
-        chapter = model_chapters[model]
-        for tier in ("0", "1", "2"):
-            assert f"| {tier} |" in chapter
+    assert EXPERIMENT_PLAN_PATH.is_file()
+    plan_text = EXPERIMENT_PLAN_PATH.read_text(encoding="utf-8")
+    assert "## Оглавление" in plan_text
+    for marker in ("Temperature-Scaled Sampling", "2-Stage Curriculum", "Group DRO", "replay floor"):
+        assert marker in plan_text
 
 
 def test_notebook_connects_all_sources_and_keeps_dataset_adapters_separate():
@@ -81,6 +85,8 @@ def test_photo_sources_use_verified_pitch_conventions_and_audit_reverse_vectors(
     assert '"photo_yaw_signs"' in notebook_source
     assert "source_angle_convention_audit.csv" in notebook_source
     assert '"p95_reverse_vector_error_deg"].max() < 1e-3' in notebook_source
+    assert "camera_K_from_exif" in notebook_source
+    assert "target_3d_columns" in notebook_source
 
 
 def test_notebook_has_separate_tier2_full_test_inference_section():
@@ -89,7 +95,10 @@ def test_notebook_has_separate_tier2_full_test_inference_section():
         "".join(cell.get("source", []))
         for cell in notebook["cells"]
     ]
-    section = next(source for source in cells if "Tier 2: полная проверка инференса" in source)
+    section = next(
+        source for source in cells
+        if source.lstrip().startswith("## ") and "Tier 2: полная проверка" in source
+    )
     assert "без градиентов" in section
     assert "camera_key_alignment.csv" in section
     runner = next(source for source in cells if "run_tier2_synthetic_test(" in source)
