@@ -182,9 +182,12 @@ def test_prepare_metrics_accepts_early_stopped_and_enforces_min_steps(tmp_path):
         prepare_metrics(run_dir)
 
 
-def test_v2_compiled_multisource_manifest_requires_equal_slices_from_all_five_sources(tmp_path):
+def test_v2_compiled_multisource_manifest_requires_equal_slices_from_all_four_sources(tmp_path):
     from gaze_pipeline.google_sheets_sync import COMPILED_TEST_SOURCE, COMPILED_TEST_SOURCES
     from gaze_pipeline.training_metrics import summarize_prediction_csv
+
+    assert set(COMPILED_TEST_SOURCES) == {"EVE", "SYNTHETIC_OWN_VIDEO", "MPIIFACEGAZE", "COLUMBIAGAZE"}
+    assert "SYNTHETIC_OWN_STILL" not in COMPILED_TEST_SOURCES
 
     run_dir = tmp_path / "run_v2"
     _create_verified_run(run_dir, model="DGAGaze", tier=1, backbone="resnet18")
@@ -237,4 +240,5 @@ def test_v2_compiled_multisource_manifest_requires_equal_slices_from_all_five_so
     pd.DataFrame([unbalanced_summary]).to_csv(run_dir / "test_summary_compiled_balanced.csv", index=False, encoding="utf-8-sig")
     with pytest.raises(ValueError, match="equal non-zero slices"):
         write_evaluation_manifest(run_dir, [0, 1, 2], 3, overwrite=True)
+
 

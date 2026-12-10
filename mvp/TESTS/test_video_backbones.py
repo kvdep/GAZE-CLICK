@@ -83,3 +83,30 @@ def test_eyenet_tier1_yolo26_runs_multicamera_temporal_input(monkeypatch):
     assert all(not parameter.requires_grad for parameter in model.cnn_layers.detector.parameters())
     assert all(parameter.requires_grad for parameter in model.cnn_layers.spatial_adapters.parameters())
     assert all(parameter.requires_grad for parameter in model.video_adapter.parameters())
+
+
+def test_spatial_grid_projection_preserves_2d_location_information():
+    from gaze_pipeline.video_backbones import SpatialGridProjection
+
+    torch.manual_seed(7)
+    proj = SpatialGridProjection(channels=8, output_dim=16)
+    left_dot = torch.zeros(1, 8, 4, 4)
+    right_dot = torch.zeros(1, 8, 4, 4)
+    left_dot[:, :, 0:2, 0:2] = 5.0
+    right_dot[:, :, 0:2, 2:4] = 5.0
+    # Global average pooling cannot distinguish left_dot from right_dot; SpatialGridProjection must.
+    assert not torch.allclose(proj(left_dot), proj(right_dot))
+
+
+def test_adapter_v2_has_larger_capacity_than_v1_while_backbone_stays_frozen(monkeypatch):
+    if not (WEIGHTS_DIR / "yolo26n.pt").is_file():
+        pytest.skip("locally downloaded yolo26n weights are unavailable")
+    monkeypatch.setenv("YOLO_CONFIG_DIR", str(MVP / "models" / "ultralytics_config"))
+    m_v1 = build_eyenet_tier(1, backbone_dir=WEIGHTS_DIR, backbone_name="yolo26n", adapter_mode="v1")
+    m_v2 = build_eyenet_tier(1, backbone_dir=WEIGHTS_DIR, backbone_name="yolo26n", adapter_mode="v2")
+    trainable_v1 = sum(p.numel() for p in m_v1.parameters() if p.requires_grad)
+    trainable_v2 = sum(p.numel() for p in m_v2.parameters() if p.requires_grad)
+    assert trainable_v2 > trainable_v1
+    assert all(not p.requires_grad for p in m_v2.cnn_layers.detector.parameters())
+    assert all(not p.requires_grad for p in m_v1.cnn_layers.detector.parameters())
+

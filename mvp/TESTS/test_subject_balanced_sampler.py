@@ -63,3 +63,39 @@ def test_extract_dataset_subject_ids_supports_eve_concat(tmp_path):
     rec_b = _DummyEveRec(tmp_path / "train02", 2)
     ids = extract_dataset_subject_ids(_DummyConcat([rec_a, rec_b]))
     assert ids == ["train01", "train01", "train01", "train02", "train02"]
+
+
+def test_default_source_mix_is_equal_four_way_without_still():
+    from gaze_pipeline.train_eve_peft import DEFAULT_SOURCE_MIX, EXCLUDED_SOURCES, build_source_schedule
+
+    assert set(DEFAULT_SOURCE_MIX) == {"EVE", "SYNTHETIC_OWN_VIDEO", "MPIIFACEGAZE", "COLUMBIAGAZE"}
+    assert "SYNTHETIC_OWN_STILL" not in DEFAULT_SOURCE_MIX
+    assert "SYNTHETIC_OWN_STILL" in EXCLUDED_SOURCES
+    assert all(abs(weight - 0.25) < 1e-9 for weight in DEFAULT_SOURCE_MIX.values())
+    _, quotas = build_source_schedule(DEFAULT_SOURCE_MIX, steps=400, seed=42)
+    assert quotas == {"EVE": 100, "SYNTHETIC_OWN_VIDEO": 100, "MPIIFACEGAZE": 100, "COLUMBIAGAZE": 100}
+
+
+def test_select_subject_balanced_indices_covers_all_subjects_in_every_prefix(tmp_path):
+    from gaze_pipeline.train_eve_peft import _select_subject_balanced_indices
+
+    class _LenConcat(_DummyConcat):
+        def __len__(self):
+            return sum(len(d) for d in self.datasets)
+
+    # 3 subjects with heavily skewed sizes (100, 100, 100) like EVE val01/val02/val03
+    ds = _LenConcat([
+        _DummyEveRec(tmp_path / "val01", 100),
+        _DummyEveRec(tmp_path / "val02", 100),
+        _DummyEveRec(tmp_path / "val03", 100),
+    ])
+    subj_ids = extract_dataset_subject_ids(ds)
+    selected = _select_subject_balanced_indices(ds, 30)
+    assert len(selected) == 30
+    assert len(set(selected)) == 30
+    total_counts = Counter(subj_ids[i] for i in selected)
+    assert total_counts == {"val01": 10, "val02": 10, "val03": 10}
+    # Even a small prefix (first 9 items) must cover all 3 subjects equally!
+    prefix_counts = Counter(subj_ids[i] for i in selected[:9])
+    assert prefix_counts == {"val01": 3, "val02": 3, "val03": 3}
+

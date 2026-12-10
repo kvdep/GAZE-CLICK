@@ -76,6 +76,26 @@ class VideoTemporalAdapter(nn.Module):
         return features + frame_delta + temporal_delta
 
 
+class SpatialGridProjection(nn.Module):
+    """Preserve 2D iris/eyelid geometry via 2x2 spatial average grid + global max pool before MLP projection."""
+
+    def __init__(self, channels: int, output_dim: int = 128, hidden_dim: int | None = None):
+        super().__init__()
+        in_features = int(channels) * 5
+        hidden = int(hidden_dim or max(256, output_dim * 2))
+        self.net = nn.Sequential(
+            nn.Linear(in_features, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, output_dim),
+        )
+
+    def forward(self, feature_map: torch.Tensor) -> torch.Tensor:
+        grid = F.adaptive_avg_pool2d(feature_map, (2, 2)).flatten(1)
+        peak = F.adaptive_max_pool2d(feature_map, 1).flatten(1)
+        return self.net(torch.cat((grid, peak), dim=-1))
+
+
 class TorchvisionGazeEncoder(nn.Module):
     """Pretrained torchvision backbone, spatial adapter, and 128-D gaze projection."""
 
@@ -84,14 +104,17 @@ class TorchvisionGazeEncoder(nn.Module):
         "convnext_tiny", "mobilenet_v3_large", "shufflenet_v2_x1_0",
     }
 
-    def __init__(self, name: str, weights_dir: str | Path, pretrained: bool = True, output_dim: int = 128):
+    def __init__(self, name: str, weights_dir: str | Path, pretrained: bool = True, output_dim: int = 128, adapter_mode: str = "v2"):
         super().__init__()
         name = str(name).lower()
         if name not in self.SUPPORTED:
             raise ValueError(f"unsupported torchvision backbone {name!r}; expected one of {sorted(self.SUPPORTED)}")
+        if adapter_mode not in ("v1", "v2"):
+            raise ValueError(f"adapter_mode must be 'v1' or 'v2'; got {adapter_mode!r}")
         from torchvision import models
 
         self.name = name
+        self.adapter_mode = adapter_mode
         self.weights_dir = Path(weights_dir)
         self.weights_dir.mkdir(parents=True, exist_ok=True)
         model = models.get_model(name, weights=None)
@@ -125,9 +148,14 @@ class TorchvisionGazeEncoder(nn.Module):
             channels = int(model.fc.in_features)
 
         self.feature_channels = channels
-        self.spatial_adapter = ConvResidualAdapter2D(channels)
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.projection = nn.Linear(channels, output_dim)
+        if adapter_mode == "v2":
+            self.spatial_adapter = ConvResidualAdapter2D(channels, bottleneck_channels=max(channels, 64))
+            self.pool = None
+            self.projection = SpatialGridProjection(channels, output_dim=output_dim, hidden_dim=max(256, output_dim * 2))
+        else:
+            self.spatial_adapter = ConvResidualAdapter2D(channels)
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.projection = nn.Linear(channels, output_dim)
         self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=True)
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=True)
         if pretrained:
@@ -146,6 +174,8 @@ class TorchvisionGazeEncoder(nn.Module):
         images_01 = (images_01 - self.rgb_mean) / self.rgb_std
         features = self.backbone(images_01)
         features = self.spatial_adapter(features)
+        if self.adapter_mode == "v2":
+            return self.projection(features)
         features = self.pool(features).flatten(1)
         return self.projection(features)
 
@@ -174,12 +204,15 @@ class Yolo26GazeEncoder(nn.Module):
 
     SUPPORTED = {"yolo26n", "yolo26s"}
 
-    def __init__(self, name: str, weights_dir: str | Path, output_dim: int = 128):
+    def __init__(self, name: str, weights_dir: str | Path, output_dim: int = 128, adapter_mode: str = "v2"):
         super().__init__()
         name = str(name).lower()
         if name not in self.SUPPORTED:
             raise ValueError(f"unsupported YOLO26 backbone {name!r}")
+        if adapter_mode not in ("v1", "v2"):
+            raise ValueError(f"adapter_mode must be 'v1' or 'v2'; got {adapter_mode!r}")
         self.name = name
+        self.adapter_mode = adapter_mode
         self.weights_dir = Path(weights_dir)
         self.weights_dir.mkdir(parents=True, exist_ok=True)
         self.weights_path = self.weights_dir / f"{name}.pt"
@@ -201,9 +234,26 @@ class Yolo26GazeEncoder(nn.Module):
         input_shapes = self._inspect_feature_shapes()
         self.feature_channels = tuple(shape[1] for shape in input_shapes)
         self.feature_strides = tuple(128 // shape[2] for shape in input_shapes)
-        self.spatial_adapters = nn.ModuleList(ConvResidualAdapter2D(channels) for channels in self.feature_channels)
-        self.projections = nn.ModuleList(nn.Linear(channels, output_dim) for channels in self.feature_channels)
-        self.fusion = nn.Sequential(nn.Linear(output_dim * len(self.feature_channels), output_dim), nn.LayerNorm(output_dim))
+        if adapter_mode == "v2":
+            self.spatial_adapters = nn.ModuleList(
+                ConvResidualAdapter2D(channels, bottleneck_channels=max(channels, 64))
+                for channels in self.feature_channels
+            )
+            self.projections = nn.ModuleList(
+                SpatialGridProjection(channels, output_dim=output_dim, hidden_dim=max(256, output_dim * 2))
+                for channels in self.feature_channels
+            )
+            self.fusion = nn.Sequential(
+                nn.Linear(output_dim * len(self.feature_channels), output_dim * 2),
+                nn.LayerNorm(output_dim * 2),
+                nn.GELU(),
+                nn.Linear(output_dim * 2, output_dim),
+                nn.LayerNorm(output_dim),
+            )
+        else:
+            self.spatial_adapters = nn.ModuleList(ConvResidualAdapter2D(channels) for channels in self.feature_channels)
+            self.projections = nn.ModuleList(nn.Linear(channels, output_dim) for channels in self.feature_channels)
+            self.fusion = nn.Sequential(nn.Linear(output_dim * len(self.feature_channels), output_dim), nn.LayerNorm(output_dim))
 
     def _capture_head_features(self, module, args):
         features = args[0]
@@ -239,19 +289,28 @@ class Yolo26GazeEncoder(nn.Module):
         projected = []
         for feature, adapter, projection in zip(feature_maps, self.spatial_adapters, self.projections):
             feature = adapter(feature)
-            feature = F.adaptive_avg_pool2d(feature, 1).flatten(1)
-            projected.append(projection(feature))
+            if self.adapter_mode == "v2":
+                projected.append(projection(feature))
+            else:
+                feature = F.adaptive_avg_pool2d(feature, 1).flatten(1)
+                projected.append(projection(feature))
         return self.fusion(torch.cat(projected, dim=-1))
 
 
-def build_video_gaze_encoder(name: str, weights_dir: str | Path, pretrained: bool = True, output_dim: int = 128):
+def build_video_gaze_encoder(
+    name: str,
+    weights_dir: str | Path,
+    pretrained: bool = True,
+    output_dim: int = 128,
+    adapter_mode: str = "v2",
+):
     """Build an encoder supported by this project and return its exact weight metadata."""
     normalized = str(name).lower()
     if normalized in Yolo26GazeEncoder.SUPPORTED:
-        encoder = Yolo26GazeEncoder(normalized, weights_dir=weights_dir, output_dim=output_dim)
+        encoder = Yolo26GazeEncoder(normalized, weights_dir=weights_dir, output_dim=output_dim, adapter_mode=adapter_mode)
     else:
         encoder = TorchvisionGazeEncoder(
-            normalized, weights_dir=weights_dir, pretrained=pretrained, output_dim=output_dim,
+            normalized, weights_dir=weights_dir, pretrained=pretrained, output_dim=output_dim, adapter_mode=adapter_mode,
         )
     path = encoder.weights_path
     digest = None
@@ -268,4 +327,5 @@ def build_video_gaze_encoder(name: str, weights_dir: str | Path, pretrained: boo
         "feature_channels": getattr(encoder, "feature_channels", None),
         "feature_strides": getattr(encoder, "feature_strides", None),
         "pretrained": bool(pretrained),
+        "adapter_mode": adapter_mode,
     }

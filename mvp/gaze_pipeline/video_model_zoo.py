@@ -498,6 +498,7 @@ def _load_eve_scpt_eyenet(
     cross_view_placement: str,
     cross_view_adapter_dim: int,
     cross_view_fusion_type: str,
+    adapter_mode: str = "v2",
 ) -> SCPTWrappedVideoModel:
     if tier == 2:
         ckpt_path = Path(weights) if weights is not None else DEFAULT_EVE_SCPT_WEIGHTS
@@ -539,6 +540,7 @@ def _load_eve_scpt_eyenet(
         cross_view_placement=cross_view_placement,
         cross_view_adapter_dim=cross_view_adapter_dim,
         cross_view_fusion_type=cross_view_fusion_type,
+        adapter_mode=adapter_mode,
     )
     return SCPTWrappedVideoModel(base, freeze_base=False)
 
@@ -556,6 +558,7 @@ def build_video_gaze_model(
     cross_view_adapter_dim: int = 64,
     cross_view_fusion_type: str = "mlp",
     window_length: int = 32,
+    adapter_mode: str = "v2",
 ) -> nn.Module:
     """Unified factory for all integrated video-gaze models across Tier 0 / 1 / 2."""
     name = str(model_name).strip()
@@ -577,6 +580,7 @@ def build_video_gaze_model(
             cross_view_placement=cross_view_placement,
             cross_view_adapter_dim=cross_view_adapter_dim,
             cross_view_fusion_type=cross_view_fusion_type,
+            adapter_mode=adapter_mode,
         )
 
     if name == "ST-Gaze":
@@ -603,6 +607,7 @@ def build_video_gaze_model(
             cross_view_placement,
             cross_view_adapter_dim,
             cross_view_fusion_type,
+            adapter_mode=adapter_mode,
         )
 
     if name == "ST-Gaze + SCPT":

@@ -45,14 +45,13 @@ from .training_metrics import summarize_prediction_csv
 
 
 DEFAULT_SOURCE_MIX = {
-    "EVE": 0.375,
-    "SYNTHETIC_OWN_VIDEO": 0.375,
-    "SYNTHETIC_OWN_STILL": 0.10,
-    "MPIIFACEGAZE": 0.09,
-    "COLUMBIAGAZE": 0.06,
+    "EVE": 0.25,
+    "SYNTHETIC_OWN_VIDEO": 0.25,
+    "MPIIFACEGAZE": 0.25,
+    "COLUMBIAGAZE": 0.25,
 }
 
-EXCLUDED_SOURCES = ("GAZE360", "RTGENE")
+EXCLUDED_SOURCES = ("GAZE360", "RTGENE", "SYNTHETIC_OWN_STILL")
 
 
 def resolve_eve_zip_path(data_dir: Path | None = None) -> Path:
@@ -433,7 +432,7 @@ def build_compiled_datasets(
     crop_cache_dir: Path | None = Path(__file__).resolve().parents[2] / "DATA" / "TRAINING_CACHE",
     include_train_and_val: bool = True,
 ):
-    """Construct all 5 active compiled datasets (EVE, SYNTHETIC_OWN video+still, MPIIFaceGaze, ColumbiaGaze)."""
+    """Construct all 4 active compiled datasets (EVE, SYNTHETIC_OWN_VIDEO, MPIIFaceGaze, ColumbiaGaze)."""
     from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
 
     data_root = project_root / "DATA"
@@ -523,56 +522,6 @@ def build_compiled_datasets(
                 crop_cache=photo_cache,
             )
 
-    if include_train_and_val:
-        static_train_meta = pd.read_parquet(synth_root / "dataset_summary/train_split.parquet")
-        static_subjects = sorted(static_train_meta["subject_id"].astype(str).unique().tolist())
-        synthetic_still_train = PhotoGazeDataset(
-            name="SYNTHETIC_OWN_STILL",
-            metadata_path=static_train_meta,
-            image_root=synth_root,
-            image_path_column="image_path",
-            subject_column="subject_id",
-            pitch_column="gaze_pitch_rad",
-            yaw_column="gaze_yaw_rad",
-            pitch_sign=1.0,
-            yaw_sign=-1.0,
-            extractor=extractor,
-            split="train",
-            seed=seed,
-            subject_split={"train": static_subjects},
-            augmentation_configs=augmentation_configs,
-            max_augmentations=augmentation_limit,
-            perspective_normalization=perspective_normalization,
-            camera_K=SYNTH_CAMERA_K,
-            crop_cache=photo_cache,
-        )
-    else:
-        synthetic_still_train = None
-
-    static_val_meta = pd.read_parquet(synth_root / "dataset_summary/val_split.parquet")
-    static_test_meta = static_val_meta.iloc[400:].reset_index(drop=True)
-    static_test_subjects = sorted(static_test_meta["subject_id"].astype(str).unique().tolist())
-    synthetic_still_test = PhotoGazeDataset(
-        name="SYNTHETIC_OWN_STILL",
-        metadata_path=static_test_meta,
-        image_root=synth_root,
-        image_path_column="image_path",
-        subject_column="subject_id",
-        pitch_column="gaze_pitch_rad",
-        yaw_column="gaze_yaw_rad",
-        pitch_sign=1.0,
-        yaw_sign=-1.0,
-        extractor=extractor,
-        split="test",
-        seed=seed,
-        subject_split={"test": static_test_subjects},
-        augmentation_configs=None,
-        max_augmentations=0,
-        perspective_normalization=perspective_normalization,
-        camera_K=SYNTH_CAMERA_K,
-        crop_cache=photo_cache,
-    )
-
     left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])
     all_synth_subjects = sorted(left_meta["subject"].astype(str).unique().tolist())
     other_subjects = [x for x in all_synth_subjects if x.casefold() != "vivian"]
@@ -643,7 +592,6 @@ def build_compiled_datasets(
         train_datasets = {
             "EVE": eve_datasets["train"],
             "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["train"],
-            "SYNTHETIC_OWN_STILL": synthetic_still_train,
             **photo_datasets["train"],
         }
         validation_datasets = {
@@ -658,7 +606,6 @@ def build_compiled_datasets(
     test_datasets = {
         "EVE": eve_datasets["test"],
         "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["test"],
-        "SYNTHETIC_OWN_STILL": synthetic_still_test,
         **photo_datasets["test"],
     }
     return train_datasets, validation_datasets, test_datasets, synth_video_root
@@ -730,6 +677,55 @@ def _select_evenly_spaced_indices(total: int, count: int) -> list[int]:
     return sorted(dict.fromkeys(indices))
 
 
+def _select_subject_balanced_indices(dataset, count: int) -> list[int]:
+    """Deterministically select up to `count` indices balanced across all subjects and interleaved round-robin."""
+    total = len(dataset)
+    if total < 1 or count < 1:
+        return []
+    if count >= total:
+        return list(range(total))
+    subject_ids = extract_dataset_subject_ids(dataset)
+    if len(subject_ids) != total:
+        return _select_evenly_spaced_indices(total, count)
+    buckets: dict[str, list[int]] = {}
+    for idx, subj in enumerate(subject_ids):
+        buckets.setdefault(str(subj), []).append(idx)
+    subjects = sorted(buckets)
+    if len(subjects) <= 1:
+        return _select_evenly_spaced_indices(total, count)
+
+    quotas = {s: 0 for s in subjects}
+    remaining = count
+    active = list(subjects)
+    while remaining > 0 and active:
+        share = max(1, remaining // len(active))
+        next_active = []
+        for s in active:
+            if remaining <= 0:
+                break
+            cap = len(buckets[s]) - quotas[s]
+            take = min(share, cap, remaining)
+            quotas[s] += take
+            remaining -= take
+            if quotas[s] < len(buckets[s]):
+                next_active.append(s)
+        active = next_active
+
+    per_subject_picks = [
+        [buckets[s][pos] for pos in _select_evenly_spaced_indices(len(buckets[s]), quotas[s])]
+        for s in subjects
+        if quotas[s] > 0
+    ]
+    # Interleave across subjects so any batch prefix (e.g. early stopping val subset) spans all subjects equally.
+    interleaved: list[int] = []
+    max_len = max((len(p) for p in per_subject_picks), default=0)
+    for step in range(max_len):
+        for picks in per_subject_picks:
+            if step < len(picks):
+                interleaved.append(picks[step])
+    return interleaved[:count]
+
+
 def evaluate_compiled_test_suite(
     *,
     model,
@@ -747,7 +743,7 @@ def evaluate_compiled_test_suite(
     overwrite_existing: bool = False,
     reuse_existing_synth: bool = False,
 ) -> Path:
-    """Evaluate all 5 held-out sources, build a balanced compiled piece CSV, and write the manifest."""
+    """Evaluate all 4 held-out sources, build a balanced compiled piece CSV, and write the manifest."""
     from .deduplicate_video_predictions import deduplicate_prediction_csv
     from .google_sheets_sync import COMPILED_TEST_SOURCE, COMPILED_TEST_SOURCES, write_evaluation_manifest
 
@@ -757,7 +753,6 @@ def evaluate_compiled_test_suite(
         else {
             "EVE": 120,
             "SYNTHETIC_OWN_VIDEO": len(test_datasets["SYNTHETIC_OWN_VIDEO"]),
-            "SYNTHETIC_OWN_STILL": len(test_datasets["SYNTHETIC_OWN_STILL"]),
             "MPIIFACEGAZE": 750,
             "COLUMBIAGAZE": len(test_datasets["COLUMBIAGAZE"]),
         }
@@ -771,7 +766,7 @@ def evaluate_compiled_test_suite(
     for name, ds in test_datasets.items():
         cap = sample_caps.get(name, len(ds))
         if cap < len(ds):
-            eval_ds = Subset(ds, _select_evenly_spaced_indices(len(ds), cap))
+            eval_ds = Subset(ds, _select_subject_balanced_indices(ds, cap))
         else:
             eval_ds = ds
         loader = DataLoader(
@@ -905,34 +900,35 @@ def main():
     parser.add_argument("--model", choices=SUPPORTED_VIDEO_MODELS, default="EyeNet-GRU")
     parser.add_argument("--tier", type=int, choices=(0, 1, 2), default=2)
     parser.add_argument("--backbone", default="resnet18")
+    parser.add_argument("--adapter-mode", choices=("v1", "v2"), default="v2")
     parser.add_argument("--weights", default=None)
     parser.add_argument("--cross-view-placement", default="none")
     parser.add_argument("--cross-view-adapter-dim", type=int, default=64)
     parser.add_argument("--cross-view-fusion-type", choices=("mlp", "attention"), default="mlp")
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=1600)
+    parser.add_argument("--steps", type=int, default=6000)
     parser.add_argument("--length", type=int, default=32)
     parser.add_argument("--stride", type=int, default=16)
     parser.add_argument("--synth-frame-step", type=int, default=2)
     parser.add_argument("--micro-batch-size", type=int, default=8)
     parser.add_argument("--grad-accumulation", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--rank", type=int, default=8)
-    parser.add_argument("--alpha", type=int, default=8)
+    parser.add_argument("--rank", type=int, default=32)
+    parser.add_argument("--alpha", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--checkpoint-interval-seconds", type=float, default=900.0)
     parser.add_argument("--validation-max-batches", type=int, default=50)
-    parser.add_argument("--eval-every-steps", type=int, default=80)
-    parser.add_argument("--early-stopping-patience", type=int, default=5)
+    parser.add_argument("--eval-every-steps", type=int, default=100)
+    parser.add_argument("--early-stopping-patience", type=int, default=8)
     parser.add_argument("--early-stopping-min-delta", type=float, default=0.05)
-    parser.add_argument("--early-stopping-min-steps", type=int, default=240)
-    parser.add_argument("--early-stopping-val-batches", type=int, default=20)
+    parser.add_argument("--early-stopping-min-steps", type=int, default=600)
+    parser.add_argument("--early-stopping-val-batches", type=int, default=40)
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--resume-run-dir", default=None)
     parser.add_argument("--resume-checkpoint", default=None)
     parser.add_argument("--init-from-checkpoint", default=None)
-    parser.add_argument("--eval-only-run-dir", default=None, help="Re-evaluate a completed run directory on the 5-source test suite")
-    parser.add_argument("--test-piece-rows", type=int, default=1200, help="Equal test prediction rows sampled from each of the 5 datasets")
+    parser.add_argument("--eval-only-run-dir", default=None, help="Re-evaluate a completed run directory on the 4-source test suite")
+    parser.add_argument("--test-piece-rows", type=int, default=1200, help="Equal test prediction rows sampled from each of the 4 datasets")
     parser.add_argument("--eve-zip", default=None)
     parser.add_argument("--crop-cache-dir", default=str(project_root / "DATA" / "TRAINING_CACHE"))
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
@@ -962,6 +958,7 @@ def main():
         args.model = str(saved_cfg["model"])
         args.tier = int(saved_cfg["tier"])
         args.backbone = str(saved_cfg.get("selected_backbone") or "resnet18")
+        args.adapter_mode = str(saved_cfg.get("adapter_mode") or "v1")
         args.weights = saved_cfg.get("weights")
         args.length = int(saved_cfg["window_length"])
         args.stride = int(saved_cfg["window_stride"])
@@ -994,9 +991,10 @@ def main():
     log_event(
         run_dir,
         "train_multisource",
-        f"startup model={args.model} tier={args.tier} backbone={args.backbone} cv={args.cross_view_placement} "
-        f"dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} epochs={args.epochs} steps={args.steps} "
-        f"es_patience={args.early_stopping_patience} eval_every={args.eval_every_steps} eval_only={eval_only_dir is not None}",
+        f"startup model={args.model} tier={args.tier} backbone={args.backbone} adapter_mode={args.adapter_mode} "
+        f"cv={args.cross_view_placement} dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} "
+        f"epochs={args.epochs} steps={args.steps} es_patience={args.early_stopping_patience} "
+        f"eval_every={args.eval_every_steps} eval_only={eval_only_dir is not None}",
     )
 
     preset = None if (args.no_augmentations or eval_only_dir is not None) else load_preset(args.augmentation_preset)
@@ -1041,6 +1039,7 @@ def main():
         cross_view_adapter_dim=args.cross_view_adapter_dim,
         cross_view_fusion_type=args.cross_view_fusion_type,
         window_length=args.length,
+        adapter_mode=args.adapter_mode,
     ).to(device)
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
@@ -1057,6 +1056,7 @@ def main():
         model.load_state_dict(payload["model"], strict=True)
         model.eval()
         log_event(run_dir, "evaluate_multisource", f"eval_only loaded={ckpt_path.name}")
+        (run_dir / "test_synthetic_own_still.csv").unlink(missing_ok=True)
         try:
             manifest_path = evaluate_compiled_test_suite(
                 model=model,
@@ -1108,17 +1108,26 @@ def main():
             pin_memory=(device.type == "cuda"),
             generator=gen,
         )
-    validation_loaders = {
-        name: DataLoader(
-            ds,
+    # Stratify validation sets round-robin across all validation subjects so every check measures full diversity.
+    val_target_samples = (
+        args.validation_max_batches * args.micro_batch_size
+        if args.validation_max_batches is not None
+        else None
+    )
+    validation_loaders = {}
+    for name, ds in validation_datasets.items():
+        if val_target_samples is not None and val_target_samples < len(ds):
+            val_ds = Subset(ds, _select_subject_balanced_indices(ds, val_target_samples))
+        else:
+            val_ds = ds
+        validation_loaders[name] = DataLoader(
+            val_ds,
             batch_size=args.micro_batch_size,
             shuffle=False,
             drop_last=False,
             num_workers=0,
             pin_memory=(device.type == "cuda"),
         )
-        for name, ds in validation_datasets.items()
-    }
 
     _, source_updates = build_source_schedule(DEFAULT_SOURCE_MIX, args.steps, args.seed)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
@@ -1140,6 +1149,16 @@ def main():
         init_from_step = int(init_payload.get("progress", {}).get("global_step", 0))
         log_event(run_dir, "train_multisource", f"initialized_from={init_from_path} prior_step={init_from_step}")
 
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=3,
+        threshold=args.early_stopping_min_delta,
+        threshold_mode="abs",
+        min_lr=1e-5,
+    )
+
     weights_sha256 = None
     if args.weights and Path(args.weights).is_file():
         digest = hashlib.sha256()
@@ -1157,6 +1176,7 @@ def main():
         "initialized_from_step": init_from_step,
         "backbone": getattr(model, "_backbone_metadata", {}),
         "selected_backbone": args.backbone,
+        "adapter_mode": args.adapter_mode,
         "window_length": args.length,
         "window_stride": args.stride,
         "synthetic_frame_step": args.synth_frame_step,
@@ -1169,6 +1189,7 @@ def main():
         "source_mix": DEFAULT_SOURCE_MIX,
         "source_updates_per_epoch": source_updates,
         "sampler_policy": "subject_balanced_round_robin",
+        "validation_policy": "subject_balanced_round_robin",
         "photo_pitch_signs": dict(EXPECTED_PHOTO_PITCH_SIGNS),
         "photo_yaw_signs": dict(EXPECTED_PHOTO_YAW_SIGNS),
         "lora_rank": args.rank,
@@ -1271,6 +1292,9 @@ def main():
             )
         else:
             no_improve_checks += 1
+        if step_num > 0:
+            scheduler.step(macro_deg)
+        current_lr = optimizer.param_groups[0]["lr"]
         with es_history_path.open("a", encoding="utf-8", newline="") as handle:
             csv.writer(handle).writerow([
                 step_num, f"{macro_deg:.6f}",
@@ -1286,7 +1310,7 @@ def main():
             run_dir,
             "early_stopping_eval",
             f"step={step_num} macro={macro_deg:.4f} best={best_val_deg:.4f}@{best_step} "
-            f"improved={improved} patience={no_improve_checks}/{args.early_stopping_patience} "
+            f"improved={improved} patience={no_improve_checks}/{args.early_stopping_patience} lr={current_lr:.2e} "
             f"eve={per_src.get('EVE', 0):.2f} synth={per_src.get('SYNTHETIC_OWN_VIDEO', 0):.2f} "
             f"mpii={per_src.get('MPIIFACEGAZE', 0):.2f} columbia={per_src.get('COLUMBIAGAZE', 0):.2f}",
         )

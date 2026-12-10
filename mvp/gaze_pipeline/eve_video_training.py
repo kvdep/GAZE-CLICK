@@ -120,6 +120,7 @@ def build_eyenet_tier(
     cross_view_placement='none',
     cross_view_adapter_dim=64,
     cross_view_fusion_type='mlp',
+    adapter_mode='v2',
 ):
     """Build EyeNet from scratch, ImageNet backbone, or author gaze weights."""
     from .cross_view_adapter import attach_cross_view_adapters
@@ -149,9 +150,10 @@ def build_eyenet_tier(
         from .video_backbones import VideoTemporalAdapter, build_video_gaze_encoder
         directory=Path(backbone_dir) if backbone_dir is not None else Path(__file__).resolve().parents[1]/'models/weights/backbones'
         directory.mkdir(parents=True,exist_ok=True)
-        encoder,metadata=build_video_gaze_encoder(backbone_name,directory,pretrained=True,output_dim=128)
+        encoder,metadata=build_video_gaze_encoder(backbone_name,directory,pretrained=True,output_dim=128,adapter_mode=adapter_mode)
         model.cnn_layers=encoder
-        model.video_adapter=VideoTemporalAdapter(feature_dim=128,hidden_dim=256,temporal_kernel=3)
+        temporal_hidden=512 if adapter_mode=='v2' else 256
+        model.video_adapter=VideoTemporalAdapter(feature_dim=128,hidden_dim=temporal_hidden,temporal_kernel=3)
         model.freeze_spatial_backbone=True
         for parameter in model.parameters():
             parameter.requires_grad_(False)

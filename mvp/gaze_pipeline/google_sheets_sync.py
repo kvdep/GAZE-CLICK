@@ -26,7 +26,6 @@ COMPILED_TEST_SOURCE = "test:COMPILED_BALANCED"
 COMPILED_TEST_SOURCES = (
     "EVE",
     "SYNTHETIC_OWN_VIDEO",
-    "SYNTHETIC_OWN_STILL",
     "MPIIFACEGAZE",
     "COLUMBIAGAZE",
 )
@@ -37,7 +36,6 @@ EXPECTED_PHOTO_PITCH_SIGNS = {
 EXPECTED_PHOTO_YAW_SIGNS = {
     "MPIIFACEGAZE": 1.0,
     "COLUMBIAGAZE": -1.0,
-    "SYNTHETIC_OWN_STILL": -1.0,
 }
 HEADERS = {
     "model": "Название модели / Архитектура",
@@ -181,7 +179,7 @@ def write_evaluation_manifest(
 
     if is_multisource:
         if set(scope.get("test_datasets", [])) != set(COMPILED_TEST_SOURCES):
-            raise ValueError("evaluation_scope.json must include all 5 active test_datasets for COMPILED_MULTISOURCE")
+            raise ValueError("evaluation_scope.json must include all 4 active test_datasets for COMPILED_MULTISOURCE")
         compiled_df = pd.read_csv(compiled_predictions_path)
         if "source" not in compiled_df.columns:
             raise ValueError("test_compiled_balanced.csv must include a 'source' column")
@@ -255,8 +253,12 @@ def prepare_metrics(
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("photo_pitch_signs") != EXPECTED_PHOTO_PITCH_SIGNS:
         raise ValueError("photo_pitch_signs in training_config.json do not match verified conventions")
-    if "photo_yaw_signs" in config and config.get("photo_yaw_signs") != EXPECTED_PHOTO_YAW_SIGNS:
-        raise ValueError("photo_yaw_signs in training_config.json do not match verified conventions")
+    if "photo_yaw_signs" in config:
+        yaw_signs = config.get("photo_yaw_signs") or {}
+        if not all(yaw_signs.get(k) == v for k, v in EXPECTED_PHOTO_YAW_SIGNS.items()):
+            raise ValueError("photo_yaw_signs in training_config.json do not match verified conventions")
+        if "SYNTHETIC_OWN_STILL" in yaw_signs and yaw_signs["SYNTHETIC_OWN_STILL"] != -1.0:
+            raise ValueError("photo_yaw_signs in training_config.json do not match verified conventions")
 
     manifest_path = run_dir / "evaluation_complete.json"
     if not manifest_path.is_file():
@@ -302,7 +304,7 @@ def prepare_metrics(
 
     if version == 2:
         if set(manifest.get("test_sources", [])) != set(COMPILED_TEST_SOURCES):
-            raise ValueError("evaluation_complete.json does not cover all 5 active test sources")
+            raise ValueError("evaluation_complete.json does not cover all 4 active test sources")
         compiled_df = pd.read_csv(run_dir / tracked["predictions_sha256"])
         counts = compiled_df["source"].value_counts()
         if set(counts.index) != set(COMPILED_TEST_SOURCES) or counts.nunique() != 1:
