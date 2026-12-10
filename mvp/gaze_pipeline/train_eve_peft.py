@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import scipy.io
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from .augmentation_selection import load_preset
 from .crop_cache import SQLiteCropCache
@@ -431,6 +431,7 @@ def build_compiled_datasets(
     perspective_normalization: bool = True,
     eve_zip: Path | None = None,
     crop_cache_dir: Path | None = Path(__file__).resolve().parents[2] / "DATA" / "TRAINING_CACHE",
+    include_train_and_val: bool = True,
 ):
     """Construct all 5 active compiled datasets (EVE, SYNTHETIC_OWN video+still, MPIIFaceGaze, ColumbiaGaze)."""
     from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
@@ -491,12 +492,13 @@ def build_compiled_datasets(
         },
     }
 
-    photo_datasets = {"train": {}, "val": {}}
+    target_splits = ("train", "val", "test") if include_train_and_val else ("test",)
+    photo_datasets = {split: {} for split in target_splits}
     for name, spec in photo_specs.items():
         frame = pd.read_parquet(spec["metadata"])
         subjects = sorted(frame[spec["subject_column"]].astype(str).unique().tolist())
         split_map = deterministic_subject_splits(subjects, seed=seed, train_fraction=0.8, validation_fraction=0.1)
-        for split in ("train", "val"):
+        for split in target_splits:
             chosen_ids = split_map[split]
             subset = frame[frame[spec["subject_column"]].astype(str).isin(chosen_ids)].copy()
             photo_datasets[split][name] = PhotoGazeDataset(
@@ -521,11 +523,38 @@ def build_compiled_datasets(
                 crop_cache=photo_cache,
             )
 
-    static_train_meta = pd.read_parquet(synth_root / "dataset_summary/train_split.parquet")
-    static_subjects = sorted(static_train_meta["subject_id"].astype(str).unique().tolist())
-    synthetic_still_train = PhotoGazeDataset(
+    if include_train_and_val:
+        static_train_meta = pd.read_parquet(synth_root / "dataset_summary/train_split.parquet")
+        static_subjects = sorted(static_train_meta["subject_id"].astype(str).unique().tolist())
+        synthetic_still_train = PhotoGazeDataset(
+            name="SYNTHETIC_OWN_STILL",
+            metadata_path=static_train_meta,
+            image_root=synth_root,
+            image_path_column="image_path",
+            subject_column="subject_id",
+            pitch_column="gaze_pitch_rad",
+            yaw_column="gaze_yaw_rad",
+            pitch_sign=1.0,
+            yaw_sign=-1.0,
+            extractor=extractor,
+            split="train",
+            seed=seed,
+            subject_split={"train": static_subjects},
+            augmentation_configs=augmentation_configs,
+            max_augmentations=augmentation_limit,
+            perspective_normalization=perspective_normalization,
+            camera_K=SYNTH_CAMERA_K,
+            crop_cache=photo_cache,
+        )
+    else:
+        synthetic_still_train = None
+
+    static_val_meta = pd.read_parquet(synth_root / "dataset_summary/val_split.parquet")
+    static_test_meta = static_val_meta.iloc[400:].reset_index(drop=True)
+    static_test_subjects = sorted(static_test_meta["subject_id"].astype(str).unique().tolist())
+    synthetic_still_test = PhotoGazeDataset(
         name="SYNTHETIC_OWN_STILL",
-        metadata_path=static_train_meta,
+        metadata_path=static_test_meta,
         image_root=synth_root,
         image_path_column="image_path",
         subject_column="subject_id",
@@ -534,11 +563,11 @@ def build_compiled_datasets(
         pitch_sign=1.0,
         yaw_sign=-1.0,
         extractor=extractor,
-        split="train",
+        split="test",
         seed=seed,
-        subject_split={"train": static_subjects},
-        augmentation_configs=augmentation_configs,
-        max_augmentations=augmentation_limit,
+        subject_split={"test": static_test_subjects},
+        augmentation_configs=None,
+        max_augmentations=0,
         perspective_normalization=perspective_normalization,
         camera_K=SYNTH_CAMERA_K,
         crop_cache=photo_cache,
@@ -558,7 +587,7 @@ def build_compiled_datasets(
             root=synth_video_root,
             extractor=extractor,
             split=split,
-            subjects=subjects,
+            subjects=synth_splits[split],
             length=window_length,
             stride=window_stride,
             frame_step=synth_frame_step,
@@ -570,7 +599,7 @@ def build_compiled_datasets(
             camera_K=SYNTH_CAMERA_K,
             crop_cache=synth_cache,
         )
-        for split, subjects in synth_splits.items()
+        for split in target_splits
     }
 
     eve_common = {
@@ -586,35 +615,51 @@ def build_compiled_datasets(
         "perspective_normalization": perspective_normalization,
         "crop_cache": eve_cache,
     }
-    eve_datasets = {
-        "train": make_eve_dataset(
+    eve_datasets = {}
+    if include_train_and_val:
+        eve_datasets["train"] = make_eve_dataset(
             **eve_common,
             split="train",
             augmentation_configs=augmentation_configs,
             max_augmentations=augmentation_limit,
             seed=seed,
-        ),
-        "val": make_eve_dataset(
+        )
+        eve_datasets["val"] = make_eve_dataset(
             **eve_common,
             split="val",
             augmentation_configs=None,
             seed=seed,
-        ),
-    }
+            subject_folders=("val01", "val02", "val03"),
+        )
+    eve_datasets["test"] = make_eve_dataset(
+        **eve_common,
+        split="test",
+        augmentation_configs=None,
+        seed=seed,
+        subject_folders=("val04", "val05"),
+    )
 
-    train_datasets = {
-        "EVE": eve_datasets["train"],
-        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["train"],
-        "SYNTHETIC_OWN_STILL": synthetic_still_train,
-        **photo_datasets["train"],
-    }
-    validation_datasets = {
-        "EVE": eve_datasets["val"],
-        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["val"],
-        **photo_datasets["val"],
-    }
+    if include_train_and_val:
+        train_datasets = {
+            "EVE": eve_datasets["train"],
+            "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["train"],
+            "SYNTHETIC_OWN_STILL": synthetic_still_train,
+            **photo_datasets["train"],
+        }
+        validation_datasets = {
+            "EVE": eve_datasets["val"],
+            "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["val"],
+            **photo_datasets["val"],
+        }
+    else:
+        train_datasets = {}
+        validation_datasets = {}
+
     test_datasets = {
+        "EVE": eve_datasets["test"],
         "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["test"],
+        "SYNTHETIC_OWN_STILL": synthetic_still_test,
+        **photo_datasets["test"],
     }
     return train_datasets, validation_datasets, test_datasets, synth_video_root
 
@@ -660,6 +705,8 @@ def _iter_crop_caches(*dataset_dicts):
             seen[id(cache)] = cache
         if hasattr(ds, "datasets"):
             stack.extend(ds.datasets)
+        if hasattr(ds, "dataset"):
+            stack.append(ds.dataset)
     return list(seen.values())
 
 
@@ -673,6 +720,171 @@ def _close_crop_caches(caches) -> None:
         cache.close()
 
 
+def _select_evenly_spaced_indices(total: int, count: int) -> list[int]:
+    """Return deterministic evenly spaced sorted unique indices inside 0..total-1."""
+    if total < 1 or count < 1:
+        return []
+    if count >= total:
+        return list(range(total))
+    indices = np.linspace(0, total - 1, count, dtype=int).tolist()
+    return sorted(dict.fromkeys(indices))
+
+
+def evaluate_compiled_test_suite(
+    *,
+    model,
+    test_datasets: dict[str, object],
+    synth_video_root: Path,
+    run_dir: Path,
+    device: torch.device,
+    micro_batch_size: int,
+    use_faces: bool,
+    window_length: int,
+    window_stride: int,
+    synth_frame_step: int,
+    test_piece_rows: int = 1200,
+    smoke: bool = False,
+    overwrite_existing: bool = False,
+    reuse_existing_synth: bool = False,
+) -> Path:
+    """Evaluate all 5 held-out sources, build a balanced compiled piece CSV, and write the manifest."""
+    from .deduplicate_video_predictions import deduplicate_prediction_csv
+    from .google_sheets_sync import COMPILED_TEST_SOURCE, COMPILED_TEST_SOURCES, write_evaluation_manifest
+
+    sample_caps = (
+        {name: min(len(ds), max(2, micro_batch_size)) for name, ds in test_datasets.items()}
+        if smoke
+        else {
+            "EVE": 120,
+            "SYNTHETIC_OWN_VIDEO": len(test_datasets["SYNTHETIC_OWN_VIDEO"]),
+            "SYNTHETIC_OWN_STILL": len(test_datasets["SYNTHETIC_OWN_STILL"]),
+            "MPIIFACEGAZE": 750,
+            "COLUMBIAGAZE": len(test_datasets["COLUMBIAGAZE"]),
+        }
+    )
+
+    test_counts = {}
+    test_summaries = []
+    test_evaluated_indices = {}
+    source_clean_dfs = {}
+
+    for name, ds in test_datasets.items():
+        cap = sample_caps.get(name, len(ds))
+        if cap < len(ds):
+            eval_ds = Subset(ds, _select_evenly_spaced_indices(len(ds), cap))
+        else:
+            eval_ds = ds
+        loader = DataLoader(
+            eval_ds,
+            batch_size=micro_batch_size,
+            shuffle=False,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=(device.type == "cuda"),
+        )
+        raw_path = run_dir / f"test_{name.lower()}.csv"
+        unique_synth_path = run_dir / f"test_{name.lower()}_unique_central_context.csv"
+        unique_synth_summary_path = run_dir / f"test_{name.lower()}_unique_central_context_summary.csv"
+
+        if name == "SYNTHETIC_OWN_VIDEO" and reuse_existing_synth and raw_path.is_file() and unique_synth_path.is_file():
+            raw_df = pd.read_csv(raw_path)
+            test_counts[name] = int(len(raw_df))
+            test_evaluated_indices[name] = list(range(len(eval_ds)))
+            test_summaries.append(summarize_prediction_csv(raw_path, source=f"test:{name}"))
+            clean_df = pd.read_csv(unique_synth_path)
+            if not unique_synth_summary_path.is_file():
+                pd.DataFrame([summarize_prediction_csv(unique_synth_path, source=f"test:{name}:unique_central_context")]).to_csv(
+                    unique_synth_summary_path, index=False, encoding="utf-8-sig"
+                )
+        else:
+            if overwrite_existing and raw_path.exists():
+                raw_path.unlink()
+            evaluated_indices = []
+            test_counts[name] = evaluate(
+                model, loader, device, raw_path, max_batches=None, use_faces=use_faces, evaluated_indices=evaluated_indices
+            )
+            test_evaluated_indices[name] = evaluated_indices
+            test_summaries.append(summarize_prediction_csv(raw_path, source=f"test:{name}"))
+            if name == "SYNTHETIC_OWN_VIDEO" and len(eval_ds) == len(ds):
+                if overwrite_existing and unique_synth_path.exists():
+                    unique_synth_path.unlink()
+                if overwrite_existing and unique_synth_summary_path.exists():
+                    unique_synth_summary_path.unlink()
+                deduplicate_prediction_csv(
+                    raw_path,
+                    synth_video_root / "cam_left/metadata.parquet",
+                    unique_synth_path,
+                    unique_synth_summary_path,
+                    window_length=window_length,
+                    window_stride=window_stride,
+                    frame_step=synth_frame_step,
+                )
+                clean_df = pd.read_csv(unique_synth_path)
+            elif name in ("EVE", "SYNTHETIC_OWN_VIDEO"):
+                raw_df = pd.read_csv(raw_path)
+                clean_df = raw_df.drop_duplicates(
+                    subset=["recording", "frame_left", "frame_right", "stream"], keep="first"
+                ).reset_index(drop=True)
+                unique_path = run_dir / f"test_{name.lower()}_unique.csv"
+                clean_df.to_csv(unique_path, index=False, encoding="utf-8-sig")
+            else:
+                clean_df = pd.read_csv(raw_path)
+
+        clean_df = clean_df[np.isfinite(clean_df["error_deg"].to_numpy(dtype=np.float64))].reset_index(drop=True)
+        source_clean_dfs[name] = clean_df
+
+    quota = min(int(test_piece_rows), *(len(df) for df in source_clean_dfs.values()))
+    if quota < 1:
+        raise ValueError("Every compiled test source must produce at least one valid prediction")
+
+    balanced_pieces = []
+    for name in COMPILED_TEST_SOURCES:
+        df = source_clean_dfs[name]
+        pick = _select_evenly_spaced_indices(len(df), quota)
+        piece = df.iloc[pick].copy()
+        piece["source"] = name
+        balanced_pieces.append(piece)
+
+    compiled_df = pd.concat(balanced_pieces, ignore_index=True)
+    compiled_csv_path = run_dir / "test_compiled_balanced.csv"
+    compiled_df.to_csv(compiled_csv_path, index=False, encoding="utf-8-sig")
+    compiled_summary = summarize_prediction_csv(compiled_csv_path, source=COMPILED_TEST_SOURCE)
+    compiled_summary["piece_rows_per_source"] = int(quota)
+    compiled_summary["sources_included"] = ",".join(COMPILED_TEST_SOURCES)
+    pd.DataFrame([compiled_summary]).to_csv(run_dir / "test_summary_compiled_balanced.csv", index=False, encoding="utf-8-sig")
+
+    if (run_dir / "test_synthetic_own_video_unique_central_context_summary.csv").is_file():
+        synth_unique_df = pd.read_csv(run_dir / "test_synthetic_own_video_unique_central_context_summary.csv")
+        synth_unique_df.to_csv(run_dir / "test_summary_unique_central_context.csv", index=False, encoding="utf-8-sig")
+
+    test_summaries.append(compiled_summary)
+    pd.DataFrame(test_summaries).to_csv(run_dir / "test_summary.csv", index=False, encoding="utf-8-sig")
+    (run_dir / "test_prediction_counts.json").write_text(json.dumps(test_counts, indent=2), encoding="utf-8")
+    (run_dir / "test_evaluated_window_indices.json").write_text(json.dumps(test_evaluated_indices, indent=2), encoding="utf-8")
+    synth_total_windows = (
+        len(test_evaluated_indices["SYNTHETIC_OWN_VIDEO"])
+        if smoke
+        else len(test_datasets["SYNTHETIC_OWN_VIDEO"])
+    )
+    evaluation_scope = {
+        "test_datasets": list(test_datasets),
+        "test_uses_video_only": False,
+        "test_piece_rows_per_source": int(quota),
+        "test_window_count_by_source": {
+            **{name: len(ds) for name, ds in test_datasets.items()},
+            "SYNTHETIC_OWN_VIDEO": synth_total_windows,
+        },
+    }
+    (run_dir / "evaluation_scope.json").write_text(json.dumps(evaluation_scope, indent=2), encoding="utf-8")
+
+    return write_evaluation_manifest(
+        run_dir,
+        processed_window_indices=test_evaluated_indices["SYNTHETIC_OWN_VIDEO"],
+        total_windows=synth_total_windows,
+        overwrite=overwrite_existing,
+    )
+
+
 def main():
     mvp_root = Path(__file__).resolve().parents[1]
     project_root = mvp_root.parent
@@ -681,12 +893,10 @@ def main():
     os.environ.setdefault("YOLO_CONFIG_DIR", str(mvp_root / "models/ultralytics_config"))
     os.environ.setdefault("XDG_CACHE_HOME", str(mvp_root / "models/cache"))
 
-    from .deduplicate_video_predictions import deduplicate_prediction_csv
     from .google_sheets_sync import (
         EXPECTED_PHOTO_PITCH_SIGNS,
         EXPECTED_PHOTO_YAW_SIGNS,
         publish_metrics,
-        write_evaluation_manifest,
     )
     from .video_model_zoo import SUPPORTED_VIDEO_MODELS, build_video_gaze_model, model_requires_faces
     from .vision import Eyes
@@ -721,6 +931,8 @@ def main():
     parser.add_argument("--resume-run-dir", default=None)
     parser.add_argument("--resume-checkpoint", default=None)
     parser.add_argument("--init-from-checkpoint", default=None)
+    parser.add_argument("--eval-only-run-dir", default=None, help="Re-evaluate a completed run directory on the 5-source test suite")
+    parser.add_argument("--test-piece-rows", type=int, default=1200, help="Equal test prediction rows sampled from each of the 5 datasets")
     parser.add_argument("--eve-zip", default=None)
     parser.add_argument("--crop-cache-dir", default=str(project_root / "DATA" / "TRAINING_CACHE"))
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
@@ -740,31 +952,54 @@ def main():
     if args.early_stopping_patience < 0 or args.eval_every_steps < 1:
         raise ValueError("early_stopping_patience must be >= 0 and eval_every_steps must be >= 1")
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    eval_only_dir = Path(args.eval_only_run_dir) if args.eval_only_run_dir else None
+    if eval_only_dir is not None:
+        config_path = eval_only_dir / "training_config.json"
+        if not config_path.is_file():
+            raise FileNotFoundError(f"Missing training_config.json in {eval_only_dir}")
+        saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        args.model = str(saved_cfg["model"])
+        args.tier = int(saved_cfg["tier"])
+        args.backbone = str(saved_cfg.get("selected_backbone") or "resnet18")
+        args.weights = saved_cfg.get("weights")
+        args.length = int(saved_cfg["window_length"])
+        args.stride = int(saved_cfg["window_stride"])
+        args.synth_frame_step = int(saved_cfg["synthetic_frame_step"])
+        args.cross_view_placement = str(saved_cfg.get("cross_view_placement") or "none")
+        args.cross_view_adapter_dim = int(saved_cfg.get("cross_view_adapter_dim", 64))
+        args.cross_view_fusion_type = str(saved_cfg.get("cross_view_fusion_type") or "mlp")
+        args.rank = int(saved_cfg.get("lora_rank", 8))
+        args.alpha = int(saved_cfg.get("lora_alpha", 8))
+        args.seed = int(saved_cfg.get("seed", 42))
+        perspective_norm = bool(saved_cfg.get("perspective_normalization", True))
+        run_dir = eval_only_dir
+    else:
+        perspective_norm = not args.no_perspective_normalization
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(
+            args.resume_run_dir
+            or (Path(args.resume_checkpoint).parent if args.resume_checkpoint else None)
+            or args.run_dir
+            or (mvp_root / "experiments" / "video_training_runs" / f"{stamp}_{args.model.replace(' ', '_').replace('/', '_')}")
+        )
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = Path(
-        args.resume_run_dir
-        or (Path(args.resume_checkpoint).parent if args.resume_checkpoint else None)
-        or args.run_dir
-        or (mvp_root / "experiments" / "video_training_runs" / f"{stamp}_{args.model.replace(' ', '_').replace('/', '_')}")
-    )
     run_dir.mkdir(parents=True, exist_ok=True)
     log_event(
         run_dir,
         "train_multisource",
         f"startup model={args.model} tier={args.tier} backbone={args.backbone} cv={args.cross_view_placement} "
         f"dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} epochs={args.epochs} steps={args.steps} "
-        f"es_patience={args.early_stopping_patience} eval_every={args.eval_every_steps}",
+        f"es_patience={args.early_stopping_patience} eval_every={args.eval_every_steps} eval_only={eval_only_dir is not None}",
     )
 
-    perspective_norm = not args.no_perspective_normalization
-    preset = None if args.no_augmentations else load_preset(args.augmentation_preset)
+    preset = None if (args.no_augmentations or eval_only_dir is not None) else load_preset(args.augmentation_preset)
     augmentation_configs = None if preset is None else preset["configs"]
     augmentation_limit = 0 if preset is None else int(preset["max_transforms"])
     extractor = Eyes(project_root / "DATA" / "SYNTHETIC_OWN" / "models" / "face_landmarker.task", size=(128, 128), context_scale=1.2)
@@ -789,6 +1024,7 @@ def main():
         perspective_normalization=perspective_norm,
         eve_zip=eve_zip_path,
         crop_cache_dir=crop_cache_dir,
+        include_train_and_val=(eval_only_dir is None),
     )
     crop_caches = _iter_crop_caches(train_datasets, validation_datasets, test_datasets)
 
@@ -813,6 +1049,40 @@ def main():
         "train_multisource",
         f"model_built total_params={total_params} trainable_params={trainable_params} use_faces={use_faces}",
     )
+
+    if eval_only_dir is not None:
+        best_path = run_dir / "best_model.pt"
+        ckpt_path = best_path if best_path.is_file() else (run_dir / "latest_resume.pt")
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(payload["model"], strict=True)
+        model.eval()
+        log_event(run_dir, "evaluate_multisource", f"eval_only loaded={ckpt_path.name}")
+        try:
+            manifest_path = evaluate_compiled_test_suite(
+                model=model,
+                test_datasets=test_datasets,
+                synth_video_root=synth_video_root,
+                run_dir=run_dir,
+                device=device,
+                micro_batch_size=args.micro_batch_size,
+                use_faces=use_faces,
+                window_length=args.length,
+                window_stride=args.stride,
+                synth_frame_step=args.synth_frame_step,
+                test_piece_rows=args.test_piece_rows,
+                smoke=args.smoke,
+                overwrite_existing=True,
+                reuse_existing_synth=True,
+            )
+        finally:
+            _close_crop_caches(crop_caches)
+        log_event(run_dir, "evaluate_multisource", f"manifest={manifest_path}")
+        if args.publish_sheets:
+            receipt = publish_metrics(run_dir)
+            log_event(run_dir, "google_sheets_sync", f"published row={receipt['row']} transport={receipt['transport']}")
+            print("Google Sheets updated:", receipt)
+        print("Eval completed:", run_dir)
+        return
 
     speed_df = _measure_forward_speed(
         model,
@@ -848,17 +1118,6 @@ def main():
             pin_memory=(device.type == "cuda"),
         )
         for name, ds in validation_datasets.items()
-    }
-    test_loaders = {
-        name: DataLoader(
-            ds,
-            batch_size=args.micro_batch_size,
-            shuffle=False,
-            drop_last=False,
-            num_workers=0,
-            pin_memory=(device.type == "cuda"),
-        )
-        for name, ds in test_datasets.items()
     }
 
     _, source_updates = build_source_schedule(DEFAULT_SOURCE_MIX, args.steps, args.seed)
@@ -1168,54 +1427,26 @@ def main():
     (run_dir / "validation_prediction_counts.json").write_text(json.dumps(validation_counts, indent=2), encoding="utf-8")
     pd.DataFrame(validation_summaries).to_csv(run_dir / "validation_summary.csv", index=False, encoding="utf-8-sig")
 
-    test_counts = {}
-    test_summaries = []
-    test_evaluated_indices = {}
-    for name, loader in test_loaders.items():
-        path = run_dir / f"test_{name.lower()}.csv"
-        evaluated_indices = []
-        test_counts[name] = evaluate(
-            model, loader, device, path, max_batches=None, use_faces=use_faces, evaluated_indices=evaluated_indices
-        )
-        test_evaluated_indices[name] = evaluated_indices
-        test_summaries.append(summarize_prediction_csv(path, source=f"test:{name}"))
-    _close_crop_caches(crop_caches)
-    (run_dir / "test_prediction_counts.json").write_text(json.dumps(test_counts, indent=2), encoding="utf-8")
-    (run_dir / "test_evaluated_window_indices.json").write_text(json.dumps(test_evaluated_indices, indent=2), encoding="utf-8")
-    pd.DataFrame(test_summaries).to_csv(run_dir / "test_summary.csv", index=False, encoding="utf-8-sig")
-    evaluation_scope = {
-        "validation_max_batches_per_source": args.validation_max_batches,
-        "validation_datasets": list(validation_loaders),
-        "test_datasets": list(test_loaders),
-        "test_uses_video_only": set(test_loaders) == {"SYNTHETIC_OWN_VIDEO"},
-        "test_window_count_by_source": {name: len(loader.dataset) for name, loader in test_loaders.items()},
-    }
-    (run_dir / "evaluation_scope.json").write_text(json.dumps(evaluation_scope, indent=2), encoding="utf-8")
-
-    unique_summaries = []
-    for name in test_loaders:
-        raw_path = run_dir / f"test_{name.lower()}.csv"
-        unique_path = run_dir / f"test_{name.lower()}_unique_central_context.csv"
-        summary_path = run_dir / f"test_{name.lower()}_unique_central_context_summary.csv"
-        deduplicate_prediction_csv(
-            raw_path,
-            synth_video_root / "cam_left/metadata.parquet",
-            unique_path,
-            summary_path,
+    try:
+        manifest_path = evaluate_compiled_test_suite(
+            model=model,
+            test_datasets=test_datasets,
+            synth_video_root=synth_video_root,
+            run_dir=run_dir,
+            device=device,
+            micro_batch_size=args.micro_batch_size,
+            use_faces=use_faces,
             window_length=args.length,
             window_stride=args.stride,
-            frame_step=args.synth_frame_step,
+            synth_frame_step=args.synth_frame_step,
+            test_piece_rows=args.test_piece_rows,
+            smoke=args.smoke,
+            overwrite_existing=False,
+            reuse_existing_synth=False,
         )
-        unique_summaries.append(pd.read_csv(summary_path).iloc[0].to_dict())
-    pd.DataFrame(unique_summaries).to_csv(run_dir / "test_summary_unique_central_context.csv", index=False, encoding="utf-8-sig")
-
-    if "SYNTHETIC_OWN_VIDEO" in test_loaders:
-        manifest_path = write_evaluation_manifest(
-            run_dir,
-            processed_window_indices=test_evaluated_indices["SYNTHETIC_OWN_VIDEO"],
-            total_windows=len(test_loaders["SYNTHETIC_OWN_VIDEO"].dataset),
-        )
-        log_event(run_dir, "evaluate_multisource", f"manifest={manifest_path}")
+    finally:
+        _close_crop_caches(crop_caches)
+    log_event(run_dir, "evaluate_multisource", f"manifest={manifest_path}")
 
     if args.publish_sheets:
         receipt = publish_metrics(run_dir)

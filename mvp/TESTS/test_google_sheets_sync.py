@@ -180,3 +180,61 @@ def test_prepare_metrics_accepts_early_stopped_and_enforces_min_steps(tmp_path):
     write_evaluation_manifest(run_dir, [0, 1, 2], 3)
     with pytest.raises(ValueError, match="early_stopping_min_steps"):
         prepare_metrics(run_dir)
+
+
+def test_v2_compiled_multisource_manifest_requires_equal_slices_from_all_five_sources(tmp_path):
+    from gaze_pipeline.google_sheets_sync import COMPILED_TEST_SOURCE, COMPILED_TEST_SOURCES
+    from gaze_pipeline.training_metrics import summarize_prediction_csv
+
+    run_dir = tmp_path / "run_v2"
+    _create_verified_run(run_dir, model="DGAGaze", tier=1, backbone="resnet18")
+    (run_dir / "evaluation_scope.json").write_text(
+        json.dumps({
+            "test_datasets": list(COMPILED_TEST_SOURCES),
+            "test_uses_video_only": False,
+            "test_window_count_by_source": {"SYNTHETIC_OWN_VIDEO": 3},
+        }),
+        encoding="utf-8",
+    )
+
+    rows = []
+    for idx, src in enumerate(COMPILED_TEST_SOURCES):
+        for sample_i in range(2):
+            tp = 0.1 * (1 if sample_i == 0 else -1)
+            ty = 0.05 * (idx - 2)
+            rows.append({
+                "recording": f"{src}_rec",
+                "frame_left": sample_i,
+                "frame_right": sample_i,
+                "timestamp_left": 0.0,
+                "timestamp_right": 0.0,
+                "stream": 0,
+                "source": src,
+                "target_pitch": tp,
+                "target_yaw": ty,
+                "prediction_pitch": tp,
+                "prediction_yaw": ty + 0.05 * (idx + 1),
+                "error_deg": 2.86478897 * (idx + 1),
+            })
+    compiled_path = run_dir / "test_compiled_balanced.csv"
+    pd.DataFrame(rows).to_csv(compiled_path, index=False, encoding="utf-8-sig")
+    summary = summarize_prediction_csv(compiled_path, source=COMPILED_TEST_SOURCE)
+    pd.DataFrame([summary]).to_csv(run_dir / "test_summary_compiled_balanced.csv", index=False, encoding="utf-8-sig")
+
+    manifest_path = write_evaluation_manifest(run_dir, [0, 1, 2], 3, overwrite=True)
+    values, manifest, spec = prepare_metrics(run_dir)
+    assert manifest_path.is_file()
+    assert manifest["version"] == 2
+    assert manifest["dataset"] == "COMPILED_MULTISOURCE"
+    assert manifest["piece_rows_per_source"] == 2
+    assert spec["model_name"] == "DGAGaze (Tier 1, resnet18 + adapter)"
+    assert abs(values["mean"] - summary["mean_angular_error_deg"]) < 1e-6
+
+    # Reject if one source slice has fewer rows than another (unbalanced)
+    unbalanced_df = pd.DataFrame(rows[:-1])
+    unbalanced_df.to_csv(compiled_path, index=False, encoding="utf-8-sig")
+    unbalanced_summary = summarize_prediction_csv(compiled_path, source=COMPILED_TEST_SOURCE)
+    pd.DataFrame([unbalanced_summary]).to_csv(run_dir / "test_summary_compiled_balanced.csv", index=False, encoding="utf-8-sig")
+    with pytest.raises(ValueError, match="equal non-zero slices"):
+        write_evaluation_manifest(run_dir, [0, 1, 2], 3, overwrite=True)
+

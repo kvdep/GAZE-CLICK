@@ -22,6 +22,14 @@ SHEET_GID = 0
 CREDENTIALS_ENV = "GAZE_GOOGLE_SHEETS_CREDENTIALS_FILE"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SYNTHETIC_VIDEO_SOURCE = "test:SYNTHETIC_OWN_VIDEO:unique_central_context"
+COMPILED_TEST_SOURCE = "test:COMPILED_BALANCED"
+COMPILED_TEST_SOURCES = (
+    "EVE",
+    "SYNTHETIC_OWN_VIDEO",
+    "SYNTHETIC_OWN_STILL",
+    "MPIIFACEGAZE",
+    "COLUMBIAGAZE",
+)
 EXPECTED_PHOTO_PITCH_SIGNS = {
     "MPIIFACEGAZE": 1.0,
     "COLUMBIAGAZE": 1.0,
@@ -111,6 +119,8 @@ def write_evaluation_manifest(
     run_dir: str | Path,
     processed_window_indices: list[int],
     total_windows: int,
+    *,
+    overwrite: bool = False,
 ) -> Path:
     """Write evaluation_complete.json only after full sequential test coverage and SHA-256 checks."""
     run_dir = Path(run_dir)
@@ -120,43 +130,48 @@ def write_evaluation_manifest(
         raise ValueError("processed_window_indices do not form the complete exact range 0..total_windows-1")
 
     scope_path = run_dir / "evaluation_scope.json"
-    summary_path = run_dir / "test_summary_unique_central_context.csv"
-    predictions_path = run_dir / "test_synthetic_own_video_unique_central_context.csv"
+    synth_summary_path = run_dir / "test_summary_unique_central_context.csv"
+    synth_predictions_path = run_dir / "test_synthetic_own_video_unique_central_context.csv"
+    compiled_summary_path = run_dir / "test_summary_compiled_balanced.csv"
+    compiled_predictions_path = run_dir / "test_compiled_balanced.csv"
     counts_path = run_dir / "test_prediction_counts.json"
     checkpoint_path = run_dir / "latest_resume.pt"
     train_metrics_path = run_dir / "train_metrics.csv"
     config_path = run_dir / "training_config.json"
 
-    required = (
-        scope_path, summary_path, predictions_path, counts_path,
-        checkpoint_path, train_metrics_path, config_path,
-    )
+    is_multisource = compiled_summary_path.is_file() and compiled_predictions_path.is_file()
+    required = [
+        scope_path, counts_path, checkpoint_path, train_metrics_path, config_path,
+        *(
+            (compiled_summary_path, compiled_predictions_path)
+            if is_multisource
+            else (synth_summary_path, synth_predictions_path)
+        ),
+    ]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing required evaluation outputs: {missing}")
 
     scope = json.loads(scope_path.read_text(encoding="utf-8"))
-    if (
-        scope.get("test_uses_video_only") is not True
-        or scope.get("test_window_count_by_source", {}).get("SYNTHETIC_OWN_VIDEO") != total_windows
-    ):
+    if scope.get("test_window_count_by_source", {}).get("SYNTHETIC_OWN_VIDEO") != total_windows:
         raise ValueError("evaluation_scope.json does not match evaluated video test windows")
 
-    summary_df = pd.read_csv(summary_path)
-    selected = summary_df[summary_df["source"].eq(SYNTHETIC_VIDEO_SOURCE)]
-    if len(selected) != 1:
-        raise ValueError("test_summary_unique_central_context.csv must have exactly one SYNTHETIC_OWN_VIDEO row")
-    row = selected.iloc[0]
-    raw_count = int(json.loads(counts_path.read_text(encoding="utf-8"))["SYNTHETIC_OWN_VIDEO"])
-    unique_df = pd.read_csv(predictions_path)
-    if (
-        int(row["prediction_rows_valid"]) != len(unique_df)
-        or int(row["unique_frame_stream_rows"]) != len(unique_df)
-        or int(row["input_prediction_rows"]) != raw_count
-    ):
-        raise ValueError("Deduplicated prediction counts do not match evaluation summary")
-    if unique_df.duplicated(["recording", "frame_left", "frame_right", "stream"]).any():
-        raise ValueError("Unique predictions CSV contains duplicate recording/frame/stream keys")
+    if synth_predictions_path.is_file() and synth_summary_path.is_file():
+        synth_df = pd.read_csv(synth_summary_path)
+        synth_sel = synth_df[synth_df["source"].eq(SYNTHETIC_VIDEO_SOURCE)]
+        if len(synth_sel) != 1:
+            raise ValueError("test_summary_unique_central_context.csv must have exactly one SYNTHETIC_OWN_VIDEO row")
+        synth_row = synth_sel.iloc[0]
+        raw_synth_count = int(json.loads(counts_path.read_text(encoding="utf-8"))["SYNTHETIC_OWN_VIDEO"])
+        unique_df = pd.read_csv(synth_predictions_path)
+        if (
+            int(synth_row["prediction_rows_valid"]) != len(unique_df)
+            or int(synth_row["unique_frame_stream_rows"]) != len(unique_df)
+            or int(synth_row["input_prediction_rows"]) != raw_synth_count
+        ):
+            raise ValueError("Deduplicated prediction counts do not match evaluation summary")
+        if unique_df.duplicated(["recording", "frame_left", "frame_right", "stream"]).any():
+            raise ValueError("Unique predictions CSV contains duplicate recording/frame/stream keys")
 
     checkpoint_early_stopped = False
     ckpt_payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -164,28 +179,66 @@ def write_evaluation_manifest(
     if ckpt_progress.get("early_stopped"):
         checkpoint_early_stopped = True
 
-    payload = {
-        "version": 1,
-        "dataset": "SYNTHETIC_OWN_VIDEO",
-        "windows_expected": total_windows,
-        "windows_processed": len(ids),
-        "window_indices_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest(),
-        "early_stopped": checkpoint_early_stopped,
-        "completed_steps": int(ckpt_progress.get("global_step", 0)) if ckpt_progress else None,
-        "best_step": ckpt_progress.get("best_step"),
-        "summary_sha256": file_sha256(summary_path),
-        "predictions_sha256": file_sha256(predictions_path),
-        "counts_sha256": file_sha256(counts_path),
-        "scope_sha256": file_sha256(scope_path),
-        "checkpoint_sha256": file_sha256(checkpoint_path),
-        "training_config_sha256": file_sha256(config_path),
-        "train_metrics_sha256": file_sha256(train_metrics_path),
-        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-    }
+    if is_multisource:
+        if set(scope.get("test_datasets", [])) != set(COMPILED_TEST_SOURCES):
+            raise ValueError("evaluation_scope.json must include all 5 active test_datasets for COMPILED_MULTISOURCE")
+        compiled_df = pd.read_csv(compiled_predictions_path)
+        if "source" not in compiled_df.columns:
+            raise ValueError("test_compiled_balanced.csv must include a 'source' column")
+        src_counts = compiled_df["source"].value_counts()
+        if set(src_counts.index) != set(COMPILED_TEST_SOURCES) or src_counts.nunique() != 1 or int(src_counts.iloc[0]) < 1:
+            raise ValueError(f"test_compiled_balanced.csv must contain equal non-zero slices per source; got {src_counts.to_dict()}")
+        summary_df = pd.read_csv(compiled_summary_path)
+        selected = summary_df[summary_df["source"].eq(COMPILED_TEST_SOURCE)]
+        if len(selected) != 1 or int(selected.iloc[0]["prediction_rows_valid"]) != len(compiled_df):
+            raise ValueError("test_summary_compiled_balanced.csv does not match test_compiled_balanced.csv")
+        payload = {
+            "version": 2,
+            "dataset": "COMPILED_MULTISOURCE",
+            "test_sources": sorted(COMPILED_TEST_SOURCES),
+            "piece_rows_per_source": int(src_counts.iloc[0]),
+            "windows_expected": total_windows,
+            "windows_processed": len(ids),
+            "window_indices_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest(),
+            "early_stopped": checkpoint_early_stopped,
+            "completed_steps": int(ckpt_progress.get("global_step", 0)) if ckpt_progress else None,
+            "best_step": ckpt_progress.get("best_step"),
+            "summary_sha256": file_sha256(compiled_summary_path),
+            "predictions_sha256": file_sha256(compiled_predictions_path),
+            "counts_sha256": file_sha256(counts_path),
+            "scope_sha256": file_sha256(scope_path),
+            "checkpoint_sha256": file_sha256(checkpoint_path),
+            "training_config_sha256": file_sha256(config_path),
+            "train_metrics_sha256": file_sha256(train_metrics_path),
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    else:
+        if scope.get("test_uses_video_only") is not True:
+            raise ValueError("evaluation_scope.json does not match evaluated video test windows")
+        payload = {
+            "version": 1,
+            "dataset": "SYNTHETIC_OWN_VIDEO",
+            "windows_expected": total_windows,
+            "windows_processed": len(ids),
+            "window_indices_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest(),
+            "early_stopped": checkpoint_early_stopped,
+            "completed_steps": int(ckpt_progress.get("global_step", 0)) if ckpt_progress else None,
+            "best_step": ckpt_progress.get("best_step"),
+            "summary_sha256": file_sha256(synth_summary_path),
+            "predictions_sha256": file_sha256(synth_predictions_path),
+            "counts_sha256": file_sha256(counts_path),
+            "scope_sha256": file_sha256(scope_path),
+            "checkpoint_sha256": file_sha256(checkpoint_path),
+            "training_config_sha256": file_sha256(config_path),
+            "train_metrics_sha256": file_sha256(train_metrics_path),
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+
     manifest_path = run_dir / "evaluation_complete.json"
-    if manifest_path.exists():
+    if manifest_path.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite existing manifest: {manifest_path}")
-    with manifest_path.open("x", encoding="utf-8") as handle:
+    mode = "w" if overwrite else "x"
+    with manifest_path.open(mode, encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
     return manifest_path
 
@@ -209,25 +262,51 @@ def prepare_metrics(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing evaluation manifest: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    version = manifest.get("version")
+    if version == 1:
+        expected_dataset = "SYNTHETIC_OWN_VIDEO"
+        expected_source = SYNTHETIC_VIDEO_SOURCE
+        tracked = {
+            "summary_sha256": "test_summary_unique_central_context.csv",
+            "predictions_sha256": "test_synthetic_own_video_unique_central_context.csv",
+            "counts_sha256": "test_prediction_counts.json",
+            "scope_sha256": "evaluation_scope.json",
+            "checkpoint_sha256": "latest_resume.pt",
+            "training_config_sha256": "training_config.json",
+            "train_metrics_sha256": "train_metrics.csv",
+        }
+    elif version == 2:
+        expected_dataset = "COMPILED_MULTISOURCE"
+        expected_source = COMPILED_TEST_SOURCE
+        tracked = {
+            "summary_sha256": "test_summary_compiled_balanced.csv",
+            "predictions_sha256": "test_compiled_balanced.csv",
+            "counts_sha256": "test_prediction_counts.json",
+            "scope_sha256": "evaluation_scope.json",
+            "checkpoint_sha256": "latest_resume.pt",
+            "training_config_sha256": "training_config.json",
+            "train_metrics_sha256": "train_metrics.csv",
+        }
+    else:
+        raise ValueError(f"Incomplete or unsupported evaluation_complete.json version: {version!r}")
+
     if (
-        manifest.get("version") != 1
-        or manifest.get("dataset") != "SYNTHETIC_OWN_VIDEO"
+        manifest.get("dataset") != expected_dataset
         or manifest.get("windows_processed") != manifest.get("windows_expected")
     ):
         raise ValueError("Incomplete or unsupported evaluation_complete.json manifest")
 
-    tracked = {
-        "summary_sha256": "test_summary_unique_central_context.csv",
-        "predictions_sha256": "test_synthetic_own_video_unique_central_context.csv",
-        "counts_sha256": "test_prediction_counts.json",
-        "scope_sha256": "evaluation_scope.json",
-        "checkpoint_sha256": "latest_resume.pt",
-        "training_config_sha256": "training_config.json",
-        "train_metrics_sha256": "train_metrics.csv",
-    }
     for key, filename in tracked.items():
         if manifest.get(key) != file_sha256(run_dir / filename):
             raise ValueError(f"SHA-256 mismatch for {filename}")
+
+    if version == 2:
+        if set(manifest.get("test_sources", [])) != set(COMPILED_TEST_SOURCES):
+            raise ValueError("evaluation_complete.json does not cover all 5 active test sources")
+        compiled_df = pd.read_csv(run_dir / tracked["predictions_sha256"])
+        counts = compiled_df["source"].value_counts()
+        if set(counts.index) != set(COMPILED_TEST_SOURCES) or counts.nunique() != 1:
+            raise ValueError("test_compiled_balanced.csv does not contain equal slices per source")
 
     checkpoint = torch.load(run_dir / "latest_resume.pt", map_location="cpu", weights_only=False)
     max_expected_steps = int(config["train_steps_per_epoch"]) * int(config["epochs"])
@@ -255,11 +334,11 @@ def prepare_metrics(
         raise ValueError("train_metrics.csv row count does not match completed optimizer steps")
 
     summary_df = pd.read_csv(run_dir / tracked["summary_sha256"])
-    selected = summary_df[summary_df["source"].eq(SYNTHETIC_VIDEO_SOURCE)]
+    selected = summary_df[summary_df["source"].eq(expected_source)]
     if len(selected) != 1:
-        raise ValueError("test_summary_unique_central_context.csv must contain one test row")
+        raise ValueError(f"{tracked['summary_sha256']} must contain one {expected_source} row")
     row = selected.iloc[0]
-    recomputed = summarize_prediction_csv(run_dir / tracked["predictions_sha256"], source=SYNTHETIC_VIDEO_SOURCE)
+    recomputed = summarize_prediction_csv(run_dir / tracked["predictions_sha256"], source=expected_source)
     metric_columns = {
         "mean": "mean_angular_error_deg",
         "median": "median_angular_error_deg",

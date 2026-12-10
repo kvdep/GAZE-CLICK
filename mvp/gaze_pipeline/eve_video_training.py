@@ -513,7 +513,7 @@ class EVESequence(Dataset):
         return result
 
 
-def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False, crop_cache=None):
+def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_configs=None, max_augmentations=3, seed=None, include_faces=False, max_gap_periods=2.5, image_source='eve_eyes', eye_extractor=None, eve_zip=None, raw_cache_dir=None, perspective_normalization=False, crop_cache=None, subject_folders=None):
     """Open a single recording or collect complete recordings under split subjects."""
     root=Path(root)
     arguments={'length':length,'stride':stride,'augmentation_configs':augmentation_configs,
@@ -539,7 +539,13 @@ def make_eve_dataset(root, split='train', length=32, stride=8, augmentation_conf
     required=('webcam_l.h5','webcam_r.h5','webcam_l.timestamps.txt','webcam_r.timestamps.txt')
     if image_source=='eve_eyes': required+=('webcam_l_eyes.mp4','webcam_r_eyes.mp4')
     if include_faces and image_source=='eve_eyes': required+=('webcam_l_face.mp4','webcam_r_face.mp4')
-    folders=sorted(p for p in root.glob(f'{split}[0-9][0-9]/*') if p.is_dir())
+    if subject_folders is not None:
+        folders=sorted(
+            p for sub in subject_folders if (root/str(sub)).is_dir()
+            for p in (root/str(sub)).iterdir() if p.is_dir()
+        )
+    else:
+        folders=sorted(p for p in root.glob(f'{split}[0-9][0-9]/*') if p.is_dir())
     datasets=[]
     index_report=[]
     rng=np.random.default_rng(seed)
