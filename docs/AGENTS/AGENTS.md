@@ -77,12 +77,13 @@
 - На шаге $0$ выход тождественен базовой модели (`zero-init` выходной проекции), а монокулярные входы ($S=2$) проходят без модификации.
 
 ### Активный состав датасетов и конвенции координат
-- **Обучение / валидация / тест (строго 4 независимых по субъектам источника; схемы смешивания `0 / A / B / C` описаны в `mvp/docs/training/EXPERIMENT_PLAN.md`):**
+- **Обучение / валидация / тест (строго subject-disjoint; схемы смешивания `0 / A / B / C` описаны в `mvp/docs/training/EXPERIMENT_PLAN.md`):**
   - `EVE` (`train01..train39` $\to$ train, `val01..val03` $\to$ val, `val04..val05` $\to$ test; сырые видео веб-камер с `I:\Саша\ВКР\eve_dataset.zip`);
-  - `SYNTHETIC_OWN_VIDEO` (`6` train / `1` val / `1` test, `seed=42`);
   - `MPIIFACEGAZE` (subject-split 80/10/10, `seed=42`, per-eye 3D target `eye_anchor - gaze_target_3d` через `target_3d_columns`);
-  - `COLUMBIAGAZE` (subject-split 80/10/10, `seed=42`, EXIF-оптика через `camera_K_from_exif`).
+  - `COLUMBIAGAZE` (subject-split 80/10/10, `seed=42`, EXIF-оптика через `camera_K_from_exif`);
+  - `SYNTHETIC_OWN_VIDEO` (`6` train / `1` val / `1` test, `seed=42`) — **временно исключён** (`--exclude-sources SYNTHETIC_OWN_VIDEO`) до исправления дефекта генератора UE5 (`build_multicam_dataset_subject.py`: `neck1+neck2` не вращают голову, `@ M_cranial` вместо `@ M_cranial.T`, `fx` рендера `~1447 px` vs `924 px`, ошибка `23.22°` с $r=+0.994$ по `head_world_yaw`, см. [`SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md`](file:///D:/ПРОФ/ВУЗ/ВКР/DATA/SYNTHETIC_OWN/SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md)).
 - **Исключённые датасеты:** `SYNTHETIC_OWN_STILL` (убран полностью), `Gaze360` (~2 м до камеры), `RT-GENE` (inpainting очков + 224×224), `KatrychukVOG`, `LPW`, `SynthesEyes`, `MetaHumanGaze`.
+- **Интерактивные схемы архитектур (`architecture_diagram.py`):** все модели и базовые бэкбоны (`ResNet-18`, `EfficientNet-B3`, `ConvNeXt-Tiny`, `YOLO26n/s`, адаптеры) строятся из живого `trace_module_hierarchy` с кликом в инспектор `kwargs`, двойным кликом для рекурсивного погружения и кэшированием `get_or_render_diagram` (RAM + `mvp/experiments/diagram_cache/`).
 - **Перспективная нормализация $W$ (`v2_rigid_contour_foreshort`):** [`perspective_normalization.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/perspective_normalization.py) использует жёсткий центроид контура глазницы `CONTOURS[side].mean(0)` (без искусственных сдвигов и без привязки к подвижной радужке), точную пинхол-глубину с учётом поворота головы (`R_head[:, 0]`), центроид всех 478 лендмарков для лица и попиксельно выровненные маски `masks_norm`. Инвариант Tier 2 zero-shot на EVE охраняется тестом [`test_tier2_zeroshot_parity.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/TESTS/test_tier2_zeroshot_parity.py).
 - **GT-координаты глаз:** `eye_centers_world_mm` не подаются в нейросеть; на инференсе используется только безмодельная стерео-триангуляция ([`geometry.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/geometry.py)).
 - **Знаки фото-наборов (`photo_pitch_signs` / `photo_yaw_signs`):** `MPIIFACEGAZE: pitch +1.0, yaw +1.0`, `COLUMBIAGAZE: pitch +1.0, yaw -1.0`.

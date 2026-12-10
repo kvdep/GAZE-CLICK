@@ -6,6 +6,8 @@
 
 Аудит причин больших ошибок и исправления координат EVE: [training_error_diagnosis_2026-12-06.md](models/training_error_diagnosis_2026-12-06.md).
 
+План экспериментов и схем смешивания датасетов: [EXPERIMENT_PLAN.md](../mvp/docs/training/EXPERIMENT_PLAN.md). Аудит дефекта UE5 в `SYNTHETIC_OWN_VIDEO`: [SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md](../DATA/SYNTHETIC_OWN/SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md).
+
 Данный документ является единой точкой навигации по всей исследовательской и инженерной документации проекта `GAZE-CLICK`. Документация строго декомпозирована по смысловым каталогам во избежание дублирования информации.
 
 ---

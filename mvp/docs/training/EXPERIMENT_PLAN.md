@@ -34,14 +34,15 @@
 | 7 | `run_tier2_synthetic_test` подавал в Tier 2 сырые аффинные кропы без `W` и проецировал на экран без обратного поворота $R_{\text{norm}}^T$ | [`video_evaluation.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/video_evaluation.py) | Включена `perspective_normalization=True, camera_K=CAMERA_K` + `invert_pitchyaw(..., R_norm)` перед пересечением с экраном | Корректный 3D-луч в системе камеры для расчёта пиксельной ошибки экрана |
 | 8 | `--eval-only-run-dir` переиспользовал старый `test_synthetic_own_video.csv` (`reuse_existing_synth=True`) | [`train_eve_peft.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/train_eve_peft.py) | Изменено на `reuse_existing_synth=False` | Переоценка всегда пересчитывает метрики актуальным пайплайном без устаревших CSV |
 | 9 | `_raw_video_path` требовал открытый `eve_zip` до проверки локального `raw_cache_dir` | [`eve_video_training.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/eve_video_training.py) | Сначала проверяется `raw_cache_dir`, затем `eve_zip` | Полностью работает на локальном кэше видео без распаковки архива |
+| 10 | **Дефект генератора UE5 в `SYNTHETIC_OWN_VIDEO`** (`build_multicam_dataset_subject.py:746-768, 883`): шейные кости `neck1+neck2` (`45%`) не вращают голову в рендере (`OLS=0.551`), строка 883 умножает на `M_cranial` вместо `M_cranial.T`, `fx` рендера `~1447 px` против `924 px` в parquet | [`SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md`](file:///D:/ПРОФ/ВУЗ/ВКР/DATA/SYNTHETIC_OWN/SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md), [`train_eve_peft.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/train_eve_peft.py) | Добавлен `--exclude-sources SYNTHETIC_OWN_VIDEO` до перерендера UE5; чистая 3-источниковая смесь (`EVE + MPIIFACEGAZE + COLUMBIAGAZE`, `1/3` каждый) | Убрано отравление градиентов ошибкой `23.22°` (`r=+0.994` с `head_world_yaw`, `resid_std=0.80°`) |
 
 Регрессионный тест [`test_tier2_zeroshot_parity.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/TESTS/test_tier2_zeroshot_parity.py) автоматически проверяет, что `EyeNet-GRU` Tier 2 zero-shot на нашем пайплайне совпадает с нативным EVE в пределах $\le 1.0^\circ$. Полный 5-субъектный прогон EVE (`val01..val05`, 0 шагов обучения): `EyeNet-GRU` `3.99° vs 4.30°` (бинокулярно `2.76° vs 3.04°`), `EVE_SCPT` `3.91° vs 4.27°` (бинокулярно `2.78° vs 3.08°`), `ST-Gaze` бинокулярно `2.81° vs 3.26°`.
 
 ---
 
-## 2. Активный скомпилированный датасет (4 источника, subject-disjoint TTS)
+## 2. Активный скомпилированный датасет (subject-disjoint TTS)
 
-Из обучения и оценки **полностью исключены** `RT-GENE`, `Gaze360` и `SYNTHETIC_OWN_STILL`. Разделение `train / val / test` строго по субъектам (пересечение субъектов $= \varnothing$).
+Из обучения и оценки **полностью исключены** `RT-GENE`, `Gaze360` и `SYNTHETIC_OWN_STILL`. **Временно исключён** `SYNTHETIC_OWN_VIDEO` до исправления генератора UE5 и перерендера (см. [`SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md`](file:///D:/ПРОФ/ВУЗ/ВКР/DATA/SYNTHETIC_OWN/SYNTHETIC_OWN_VIDEO_DEFECT_AUDIT.md)). Текущее чистое обучение и тест идут на **3 реальных человеческих датасетах (`EVE`, `MPIIFACEGAZE`, `COLUMBIAGAZE`)** с равной долей `1/3` каждый. Разделение `train / val / test` строго по субъектам (пересечение субъектов $= \varnothing$).
 
 | Источник | Тип | Субъекты (Train / Val / Test) | Train сэмплов | Уникальных видов глаз / сэмпл | Уникальных видов глаз в Train | Камера `K` |
 | --- | --- | :---: | ---: | ---: | ---: | --- |

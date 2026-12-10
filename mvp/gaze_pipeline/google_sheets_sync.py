@@ -151,7 +151,9 @@ def write_evaluation_manifest(
         raise FileNotFoundError(f"Missing required evaluation outputs: {missing}")
 
     scope = json.loads(scope_path.read_text(encoding="utf-8"))
-    if scope.get("test_window_count_by_source", {}).get("SYNTHETIC_OWN_VIDEO") != total_windows:
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    primary_video_source = str(scope.get("primary_video_source") or "SYNTHETIC_OWN_VIDEO")
+    if scope.get("test_window_count_by_source", {}).get(primary_video_source) != total_windows:
         raise ValueError("evaluation_scope.json does not match evaluated video test windows")
 
     if synth_predictions_path.is_file() and synth_summary_path.is_file():
@@ -178,13 +180,17 @@ def write_evaluation_manifest(
         checkpoint_early_stopped = True
 
     if is_multisource:
-        if set(scope.get("test_datasets", [])) != set(COMPILED_TEST_SOURCES):
-            raise ValueError("evaluation_scope.json must include all 4 active test_datasets for COMPILED_MULTISOURCE")
+        cfg_sources = set((cfg.get("source_mix") or {}).keys())
+        expected_sources = cfg_sources if cfg_sources else set(COMPILED_TEST_SOURCES)
+        if not expected_sources.issubset(set(COMPILED_TEST_SOURCES)) or len(expected_sources) < 2:
+            raise ValueError(f"Unsupported active source set in training_config.json: {sorted(expected_sources)}")
+        if set(scope.get("test_datasets", [])) != expected_sources:
+            raise ValueError(f"evaluation_scope.json test_datasets must match active sources {sorted(expected_sources)}")
         compiled_df = pd.read_csv(compiled_predictions_path)
         if "source" not in compiled_df.columns:
             raise ValueError("test_compiled_balanced.csv must include a 'source' column")
         src_counts = compiled_df["source"].value_counts()
-        if set(src_counts.index) != set(COMPILED_TEST_SOURCES) or src_counts.nunique() != 1 or int(src_counts.iloc[0]) < 1:
+        if set(src_counts.index) != expected_sources or src_counts.nunique() != 1 or int(src_counts.iloc[0]) < 1:
             raise ValueError(f"test_compiled_balanced.csv must contain equal non-zero slices per source; got {src_counts.to_dict()}")
         summary_df = pd.read_csv(compiled_summary_path)
         selected = summary_df[summary_df["source"].eq(COMPILED_TEST_SOURCE)]
@@ -193,7 +199,7 @@ def write_evaluation_manifest(
         payload = {
             "version": 2,
             "dataset": "COMPILED_MULTISOURCE",
-            "test_sources": sorted(COMPILED_TEST_SOURCES),
+            "test_sources": sorted(expected_sources),
             "piece_rows_per_source": int(src_counts.iloc[0]),
             "windows_expected": total_windows,
             "windows_processed": len(ids),
@@ -303,11 +309,15 @@ def prepare_metrics(
             raise ValueError(f"SHA-256 mismatch for {filename}")
 
     if version == 2:
-        if set(manifest.get("test_sources", [])) != set(COMPILED_TEST_SOURCES):
-            raise ValueError("evaluation_complete.json does not cover all 4 active test sources")
+        cfg_sources = set((config.get("source_mix") or {}).keys())
+        expected_sources = cfg_sources if cfg_sources else set(COMPILED_TEST_SOURCES)
+        if not expected_sources.issubset(set(COMPILED_TEST_SOURCES)) or len(expected_sources) < 2:
+            raise ValueError(f"Unsupported active source set in training_config.json: {sorted(expected_sources)}")
+        if set(manifest.get("test_sources", [])) != expected_sources:
+            raise ValueError(f"evaluation_complete.json does not cover active test sources {sorted(expected_sources)}")
         compiled_df = pd.read_csv(run_dir / tracked["predictions_sha256"])
         counts = compiled_df["source"].value_counts()
-        if set(counts.index) != set(COMPILED_TEST_SOURCES) or counts.nunique() != 1:
+        if set(counts.index) != expected_sources or counts.nunique() != 1:
             raise ValueError("test_compiled_balanced.csv does not contain equal slices per source")
 
     checkpoint = torch.load(run_dir / "latest_resume.pt", map_location="cpu", weights_only=False)

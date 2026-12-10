@@ -431,10 +431,12 @@ def build_compiled_datasets(
     eve_zip: Path | None = None,
     crop_cache_dir: Path | None = Path(__file__).resolve().parents[2] / "DATA" / "TRAINING_CACHE",
     include_train_and_val: bool = True,
+    excluded_sources: tuple[str, ...] = (),
 ):
-    """Construct all 4 active compiled datasets (EVE, SYNTHETIC_OWN_VIDEO, MPIIFaceGaze, ColumbiaGaze)."""
+    """Construct active compiled datasets (EVE, SYNTHETIC_OWN_VIDEO, MPIIFaceGaze, ColumbiaGaze minus excluded_sources)."""
     from .video_evaluation import CAMERA_K as SYNTH_CAMERA_K
 
+    excluded_set = {str(s).strip().upper() for s in excluded_sources if str(s).strip()}
     data_root = project_root / "DATA"
     eve_root = data_root / "EVE_NORMALIZED_STEREO"
     synth_root = data_root / "SYNTHETIC_OWN"
@@ -446,8 +448,8 @@ def build_compiled_datasets(
         cache_root = Path(crop_cache_dir)
         cache_root.mkdir(parents=True, exist_ok=True)
         photo_cache = SQLiteCropCache(cache_root / "photo_crops.sqlite")
-        synth_cache = SQLiteCropCache(cache_root / "synth_crops.sqlite")
-        eve_cache = SQLiteCropCache(cache_root / "eve_crops.sqlite")
+        synth_cache = SQLiteCropCache(cache_root / "synth_crops.sqlite") if "SYNTHETIC_OWN_VIDEO" not in excluded_set else None
+        eve_cache = SQLiteCropCache(cache_root / "eve_crops.sqlite") if "EVE" not in excluded_set else None
     else:
         photo_cache = None
         synth_cache = None
@@ -501,6 +503,8 @@ def build_compiled_datasets(
     target_splits = ("train", "val", "test") if include_train_and_val else ("test",)
     photo_datasets = {split: {} for split in target_splits}
     for name, spec in photo_specs.items():
+        if name in excluded_set:
+            continue
         frame = pd.read_parquet(spec["metadata"])
         subjects = sorted(frame[spec["subject_column"]].astype(str).unique().tolist())
         split_map = deterministic_subject_splits(subjects, seed=seed, train_fraction=0.8, validation_fraction=0.1)
@@ -530,92 +534,96 @@ def build_compiled_datasets(
                 target_3d_columns=spec["target_3d_columns"],
             )
 
-    left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])
-    all_synth_subjects = sorted(left_meta["subject"].astype(str).unique().tolist())
-    other_subjects = [x for x in all_synth_subjects if x.casefold() != "vivian"]
-    np.random.default_rng(seed).shuffle(other_subjects)
-    synth_splits = {
-        "train": sorted(["vivian"] + other_subjects[:5]),
-        "val": sorted(other_subjects[5:6]),
-        "test": sorted(other_subjects[6:]),
-    }
-    synthetic_video_datasets = {
-        split: SyntheticOwnVideoDataset(
-            root=synth_video_root,
-            extractor=extractor,
-            split=split,
-            subjects=synth_splits[split],
-            length=window_length,
-            stride=window_stride,
-            frame_step=synth_frame_step,
-            seed=seed,
-            augmentation_configs=augmentation_configs if split == "train" else None,
-            max_augmentations=augmentation_limit,
-            include_faces=True,
-            perspective_normalization=perspective_normalization,
-            camera_K=SYNTH_CAMERA_K,
-            crop_cache=synth_cache,
-        )
-        for split in target_splits
-    }
+    synthetic_video_datasets = {}
+    if "SYNTHETIC_OWN_VIDEO" not in excluded_set:
+        left_meta = pd.read_parquet(synth_video_root / "cam_left/metadata.parquet", columns=["subject"])
+        all_synth_subjects = sorted(left_meta["subject"].astype(str).unique().tolist())
+        other_subjects = [x for x in all_synth_subjects if x.casefold() != "vivian"]
+        np.random.default_rng(seed).shuffle(other_subjects)
+        synth_splits = {
+            "train": sorted(["vivian"] + other_subjects[:5]),
+            "val": sorted(other_subjects[5:6]),
+            "test": sorted(other_subjects[6:]),
+        }
+        synthetic_video_datasets = {
+            split: SyntheticOwnVideoDataset(
+                root=synth_video_root,
+                extractor=extractor,
+                split=split,
+                subjects=synth_splits[split],
+                length=window_length,
+                stride=window_stride,
+                frame_step=synth_frame_step,
+                seed=seed,
+                augmentation_configs=augmentation_configs if split == "train" else None,
+                max_augmentations=augmentation_limit,
+                include_faces=True,
+                perspective_normalization=perspective_normalization,
+                camera_K=SYNTH_CAMERA_K,
+                crop_cache=synth_cache,
+            )
+            for split in target_splits
+        }
 
-    eve_common = {
-        "root": eve_root,
-        "length": window_length,
-        "stride": window_stride,
-        "include_faces": True,
-        "max_gap_periods": 2.5,
-        "image_source": "mediapipe_raw",
-        "eye_extractor": extractor,
-        "eve_zip": eve_archive,
-        "raw_cache_dir": eve_raw_cache,
-        "perspective_normalization": perspective_normalization,
-        "crop_cache": eve_cache,
-    }
     eve_datasets = {}
-    if include_train_and_val:
-        eve_datasets["train"] = make_eve_dataset(
+    if "EVE" not in excluded_set:
+        eve_common = {
+            "root": eve_root,
+            "length": window_length,
+            "stride": window_stride,
+            "include_faces": True,
+            "max_gap_periods": 2.5,
+            "image_source": "mediapipe_raw",
+            "eye_extractor": extractor,
+            "eve_zip": eve_archive,
+            "raw_cache_dir": eve_raw_cache,
+            "perspective_normalization": perspective_normalization,
+            "crop_cache": eve_cache,
+        }
+        if include_train_and_val:
+            eve_datasets["train"] = make_eve_dataset(
+                **eve_common,
+                split="train",
+                augmentation_configs=augmentation_configs,
+                max_augmentations=augmentation_limit,
+                seed=seed,
+            )
+            eve_datasets["val"] = make_eve_dataset(
+                **eve_common,
+                split="val",
+                augmentation_configs=None,
+                seed=seed,
+                subject_folders=("val01", "val02", "val03"),
+            )
+        eve_datasets["test"] = make_eve_dataset(
             **eve_common,
-            split="train",
-            augmentation_configs=augmentation_configs,
-            max_augmentations=augmentation_limit,
-            seed=seed,
-        )
-        eve_datasets["val"] = make_eve_dataset(
-            **eve_common,
-            split="val",
+            split="test",
             augmentation_configs=None,
             seed=seed,
-            subject_folders=("val01", "val02", "val03"),
+            subject_folders=("val04", "val05"),
         )
-    eve_datasets["test"] = make_eve_dataset(
-        **eve_common,
-        split="test",
-        augmentation_configs=None,
-        seed=seed,
-        subject_folders=("val04", "val05"),
-    )
 
     if include_train_and_val:
-        train_datasets = {
-            "EVE": eve_datasets["train"],
-            "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["train"],
-            **photo_datasets["train"],
-        }
-        validation_datasets = {
-            "EVE": eve_datasets["val"],
-            "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["val"],
-            **photo_datasets["val"],
-        }
+        train_datasets = {}
+        validation_datasets = {}
+        if "EVE" in eve_datasets or "train" in eve_datasets:
+            train_datasets["EVE"] = eve_datasets["train"]
+            validation_datasets["EVE"] = eve_datasets["val"]
+        if "train" in synthetic_video_datasets:
+            train_datasets["SYNTHETIC_OWN_VIDEO"] = synthetic_video_datasets["train"]
+            validation_datasets["SYNTHETIC_OWN_VIDEO"] = synthetic_video_datasets["val"]
+        train_datasets.update(photo_datasets["train"])
+        validation_datasets.update(photo_datasets["val"])
     else:
         train_datasets = {}
         validation_datasets = {}
 
-    test_datasets = {
-        "EVE": eve_datasets["test"],
-        "SYNTHETIC_OWN_VIDEO": synthetic_video_datasets["test"],
-        **photo_datasets["test"],
-    }
+    test_datasets = {}
+    if "test" in eve_datasets:
+        test_datasets["EVE"] = eve_datasets["test"]
+    if "test" in synthetic_video_datasets:
+        test_datasets["SYNTHETIC_OWN_VIDEO"] = synthetic_video_datasets["test"]
+    test_datasets.update(photo_datasets["test"])
     return train_datasets, validation_datasets, test_datasets, synth_video_root
 
 
@@ -759,10 +767,11 @@ def evaluate_compiled_test_suite(
         {name: min(len(ds), max(2, micro_batch_size)) for name, ds in test_datasets.items()}
         if smoke
         else {
-            "EVE": 120,
-            "SYNTHETIC_OWN_VIDEO": len(test_datasets["SYNTHETIC_OWN_VIDEO"]),
-            "MPIIFACEGAZE": 750,
-            "COLUMBIAGAZE": len(test_datasets["COLUMBIAGAZE"]),
+            name: (
+                120 if name == "EVE"
+                else (750 if name == "MPIIFACEGAZE" else len(ds))
+            )
+            for name, ds in test_datasets.items()
         }
     )
 
@@ -840,8 +849,9 @@ def evaluate_compiled_test_suite(
     if quota < 1:
         raise ValueError("Every compiled test source must produce at least one valid prediction")
 
+    active_sources = [name for name in COMPILED_TEST_SOURCES if name in source_clean_dfs]
     balanced_pieces = []
-    for name in COMPILED_TEST_SOURCES:
+    for name in active_sources:
         df = source_clean_dfs[name]
         pick = _select_evenly_spaced_indices(len(df), quota)
         piece = df.iloc[pick].copy()
@@ -853,7 +863,7 @@ def evaluate_compiled_test_suite(
     compiled_df.to_csv(compiled_csv_path, index=False, encoding="utf-8-sig")
     compiled_summary = summarize_prediction_csv(compiled_csv_path, source=COMPILED_TEST_SOURCE)
     compiled_summary["piece_rows_per_source"] = int(quota)
-    compiled_summary["sources_included"] = ",".join(COMPILED_TEST_SOURCES)
+    compiled_summary["sources_included"] = ",".join(active_sources)
     pd.DataFrame([compiled_summary]).to_csv(run_dir / "test_summary_compiled_balanced.csv", index=False, encoding="utf-8-sig")
 
     if (run_dir / "test_synthetic_own_video_unique_central_context_summary.csv").is_file():
@@ -864,26 +874,24 @@ def evaluate_compiled_test_suite(
     pd.DataFrame(test_summaries).to_csv(run_dir / "test_summary.csv", index=False, encoding="utf-8-sig")
     (run_dir / "test_prediction_counts.json").write_text(json.dumps(test_counts, indent=2), encoding="utf-8")
     (run_dir / "test_evaluated_window_indices.json").write_text(json.dumps(test_evaluated_indices, indent=2), encoding="utf-8")
-    synth_total_windows = (
-        len(test_evaluated_indices["SYNTHETIC_OWN_VIDEO"])
-        if smoke
-        else len(test_datasets["SYNTHETIC_OWN_VIDEO"])
-    )
+    primary_video_source = "SYNTHETIC_OWN_VIDEO" if "SYNTHETIC_OWN_VIDEO" in test_datasets else ("EVE" if "EVE" in test_datasets else active_sources[0])
+    primary_total_windows = len(test_evaluated_indices[primary_video_source])
     evaluation_scope = {
         "test_datasets": list(test_datasets),
+        "primary_video_source": primary_video_source,
         "test_uses_video_only": False,
         "test_piece_rows_per_source": int(quota),
         "test_window_count_by_source": {
             **{name: len(ds) for name, ds in test_datasets.items()},
-            "SYNTHETIC_OWN_VIDEO": synth_total_windows,
+            primary_video_source: primary_total_windows,
         },
     }
     (run_dir / "evaluation_scope.json").write_text(json.dumps(evaluation_scope, indent=2), encoding="utf-8")
 
     return write_evaluation_manifest(
         run_dir,
-        processed_window_indices=test_evaluated_indices["SYNTHETIC_OWN_VIDEO"],
-        total_windows=synth_total_windows,
+        processed_window_indices=test_evaluated_indices[primary_video_source],
+        total_windows=primary_total_windows,
         overwrite=overwrite_existing,
     )
 
@@ -946,6 +954,7 @@ def main():
     parser.add_argument("--augmentation-preset", default=str(Path(__file__).with_name("augmentation_preset.json")))
     parser.add_argument("--no-augmentations", action="store_true")
     parser.add_argument("--no-perspective-normalization", action="store_true")
+    parser.add_argument("--exclude-sources", default="", help="Comma-separated dataset names to exclude (e.g. SYNTHETIC_OWN_VIDEO)")
     parser.add_argument("--publish-sheets", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Run a 1-epoch 6-step smoke pipeline check")
     args = parser.parse_args()
@@ -962,6 +971,7 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     eval_only_dir = Path(args.eval_only_run_dir) if args.eval_only_run_dir else None
+    cli_excluded = tuple(s.strip().upper() for s in str(args.exclude_sources).split(",") if s.strip())
     if eval_only_dir is not None:
         config_path = eval_only_dir / "training_config.json"
         if not config_path.is_file():
@@ -982,6 +992,9 @@ def main():
         args.alpha = int(saved_cfg.get("lora_alpha", 8))
         args.seed = int(saved_cfg.get("seed", 42))
         perspective_norm = bool(saved_cfg.get("perspective_normalization", True))
+        saved_mix = saved_cfg.get("source_mix") or {}
+        if saved_mix:
+            cli_excluded = tuple(s for s in DEFAULT_SOURCE_MIX if s not in saved_mix)
         run_dir = eval_only_dir
     else:
         perspective_norm = not args.no_perspective_normalization
@@ -1006,7 +1019,7 @@ def main():
         f"startup model={args.model} tier={args.tier} backbone={args.backbone} adapter_mode={args.adapter_mode} "
         f"cv={args.cross_view_placement} dim={args.cross_view_adapter_dim} fusion={args.cross_view_fusion_type} "
         f"epochs={args.epochs} steps={args.steps} es_patience={args.early_stopping_patience} "
-        f"eval_every={args.eval_every_steps} eval_only={eval_only_dir is not None}",
+        f"eval_every={args.eval_every_steps} excluded={list(cli_excluded)} eval_only={eval_only_dir is not None}",
     )
 
     preset = None if (args.no_augmentations or eval_only_dir is not None) else load_preset(args.augmentation_preset)
@@ -1035,6 +1048,7 @@ def main():
         eve_zip=eve_zip_path,
         crop_cache_dir=crop_cache_dir,
         include_train_and_val=(eval_only_dir is None),
+        excluded_sources=cli_excluded,
     )
     crop_caches = _iter_crop_caches(train_datasets, validation_datasets, test_datasets)
 
@@ -1096,9 +1110,10 @@ def main():
         print("Eval completed:", run_dir)
         return
 
+    speed_source = "SYNTHETIC_OWN_VIDEO" if "SYNTHETIC_OWN_VIDEO" in validation_datasets else ("EVE" if "EVE" in validation_datasets else next(iter(validation_datasets)))
     speed_df = _measure_forward_speed(
         model,
-        validation_datasets["SYNTHETIC_OWN_VIDEO"][0],
+        validation_datasets[speed_source][0],
         device,
         use_faces=use_faces,
         model_name=args.model,
@@ -1141,7 +1156,8 @@ def main():
             pin_memory=(device.type == "cuda"),
         )
 
-    _, source_updates = build_source_schedule(DEFAULT_SOURCE_MIX, args.steps, args.seed)
+    active_source_mix = {name: 1.0 / len(train_datasets) for name in train_datasets}
+    _, source_updates = build_source_schedule(active_source_mix, args.steps, args.seed)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
 
     init_from_path = Path(args.init_from_checkpoint).resolve() if args.init_from_checkpoint else None
@@ -1198,7 +1214,7 @@ def main():
         "train_steps_per_epoch": args.steps,
         "epochs": args.epochs,
         "learning_rate": args.lr,
-        "source_mix": DEFAULT_SOURCE_MIX,
+        "source_mix": active_source_mix,
         "source_updates_per_epoch": source_updates,
         "sampler_policy": "subject_balanced_round_robin",
         "validation_policy": "subject_balanced_round_robin",
@@ -1220,7 +1236,7 @@ def main():
         "device": str(device),
         "max_validation_batches_per_source": args.validation_max_batches,
         "perspective_normalization": perspective_norm,
-        "excluded_sources": list(EXCLUDED_SOURCES),
+        "excluded_sources": list(dict.fromkeys((*EXCLUDED_SOURCES, *cli_excluded))),
     }
     (run_dir / "training_config.json").write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1384,7 +1400,7 @@ def main():
                 device=device,
                 epoch=epoch,
                 output_csv=metrics_path,
-                source_mix=DEFAULT_SOURCE_MIX,
+                source_mix=active_source_mix,
                 steps=args.steps,
                 accumulation_steps=args.grad_accumulation,
                 seed=args.seed,

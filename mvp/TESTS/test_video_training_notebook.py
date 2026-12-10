@@ -42,8 +42,13 @@ def test_review_notebooks_have_top_level_table_of_contents_and_complete_specs():
         assert model_name in arch_source, f"Architecture notebook missing {model_name}"
     for bb in ("yolo26n", "yolo26s", "convnext_tiny"):
         assert bb in arch_source, f"Architecture notebook missing backbone {bb}"
-    assert "register_forward_hook" in arch_source
+    assert "register_forward_hook" in arch_source or "trace_module_hierarchy" in arch_source
     assert "render_interactive_svg_diagram" in arch_source
+    assert "attach_live_subgraphs" in arch_source
+    assert "build_full_module_diagram" in arch_source
+    assert "get_or_render_diagram" in arch_source
+    assert "EfficientNet-B3" in arch_source and "ResNet-18" in arch_source
+    assert "## Глава 6." in arch_source
 
     ag_nb = json.loads(AGNOSTIC_NOTEBOOK_PATH.read_text(encoding="utf-8"))
     ag_source = "\n".join("".join(c.get("source", [])) for c in ag_nb["cells"])
