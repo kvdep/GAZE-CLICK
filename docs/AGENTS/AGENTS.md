@@ -18,7 +18,9 @@
 
 ## 2. Как работать с Google Sheets и таблицей лидерборда
 
-- **Целевая таблица:** `https://docs.google.com/spreadsheets/d/1J4LHhZXiZYnBFjymL6ayOt2jAafnt4sISfhsUsNiKLo/edit?usp=sharing` (`SHEET_ID = "1J4LHhZXiZYnBFjymL6ayOt2jAafnt4sISfhsUsNiKLo"`, `SHEET_GID = 0`).
+- **Целевая таблица:** `https://docs.google.com/spreadsheets/d/1J4LHhZXiZYnBFjymL6ayOt2jAafnt4sISfhsUsNiKLo/edit?usp=sharing` (`SHEET_ID = "1J4LHhZXiZYnBFjymL6ayOt2jAafnt4sISfhsUsNiKLo"`):
+  - **`BEST` (`gid=0`)** — только **лучший** подтверждённый результат для каждой архитектуры (`should_update_best_row` не позволяет более слабому прогону перезаписать лучший).
+  - **`LOG` (`gid=1483585971`)** — хронологический журнал **всех** верифицированных запусков (`LOG_HEADERS`, 29 колонок: время, per-dataset и compiled метрики, P95, R², val-кривые, время обучения, пик RAM/VRAM, скорость GPU/FPS, параметры, гиперпараметры, флаг обновления `BEST` и словесное описание эксперимента + следующий шаг).
 - **Единый модуль:** [`mvp/gaze_pipeline/google_sheets_sync.py`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/google_sheets_sync.py).
 - **Ревью-ноутбук:** [`mvp/notebooks/metric_scoring/google_sheets_automatic_update_review.ipynb`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/notebooks/metric_scoring/google_sheets_automatic_update_review.ipynb) и финальная ячейка [`mvp/notebooks/training/video_gaze_peft_training.ipynb`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/notebooks/training/video_gaze_peft_training.ipynb).
 
@@ -30,8 +32,8 @@
    - где метрику принципиально нельзя посчитать для данного типа входа/задачи — ставится **`—`**;
    - где инференс или профилирование локально ещё не проводились — клетка **оставляется пустой и закрашивается светло-красным цветом**.
 5. **Требования для программной записи метрик (`publish_metrics`):**
-    - Ключ сервисного аккаунта Google задаётся в `GAZE_GOOGLE_SHEETS_CREDENTIALS_FILE` (только на диске `D:`). Если переменная не задана, [`publish_metrics()`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/google_sheets_sync.py) автоматически использует headless Chrome (`_publish_via_browser`) с последующей перепроверкой по публичному CSV.
-    - [`evaluate_compiled_test_suite()`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/train_eve_peft.py) оценивает отложенные тестовые выборки всех 4 датасетов (`EVE`, `SYNTHETIC_OWN_VIDEO`, `MPIIFACEGAZE`, `COLUMBIAGAZE`), формирует равный срез `test_compiled_balanced.csv` (`25%` на источник) и записывает манифест `evaluation_complete.json` (`version=2`, `COMPILED_MULTISOURCE`).
+    - Ключ сервисного аккаунта Google задаётся в `GAZE_GOOGLE_SHEETS_CREDENTIALS_FILE` (только на диске `D:`). Если переменная не задана, [`publish_metrics()`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/google_sheets_sync.py) автоматически использует headless Chrome (`_publish_via_browser` для `BEST` + `append_log_rows_via_browser` для `LOG`) с последующей перепроверкой по публичному CSV.
+    - [`evaluate_compiled_test_suite()`](file:///D:/ПРОФ/ВУЗ/ВКР/mvp/gaze_pipeline/train_eve_peft.py) оценивает отложенные тестовые выборки активных датасетов, формирует равный срез `test_compiled_balanced.csv` и записывает манифест `evaluation_complete.json` (`version=2`, `COMPILED_MULTISOURCE`).
     - `prepare_metrics(RUN_DIR)` проверяет `photo_pitch_signs` / `photo_yaw_signs`, SHA-256 всех артефактов, завершённость шагов обучения (или валидный Early Stopping) и пересчитывает метрики из `test_compiled_balanced.csv`.
     - [`scripts/audit_video_model_registry.py`](file:///D:/ПРОФ/ВУЗ/ВКР/scripts/audit_video_model_registry.py) проверяет согласованность видеомоделей листа и [`docs/models/video_model_registry.csv`](file:///D:/ПРОФ/ВУЗ/ВКР/docs/models/video_model_registry.csv).
 

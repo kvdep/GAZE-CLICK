@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from .training_metrics import summarize_prediction_csv
 
 SHEET_ID = "1J4LHhZXiZYnBFjymL6ayOt2jAafnt4sISfhsUsNiKLo"
 SHEET_GID = 0
+LOG_SHEET_GID = 1483585971
 CREDENTIALS_ENV = "GAZE_GOOGLE_SHEETS_CREDENTIALS_FILE"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SYNTHETIC_VIDEO_SOURCE = "test:SYNTHETIC_OWN_VIDEO:unique_central_context"
@@ -48,7 +50,39 @@ EXTRA_HEADERS = {
     "applicability": "Применимость",
     "gpu_ms": "Задержка GPU (мс)",
     "vram_mb": "Потребление VRAM (МБ)",
+    "weights": "Место, где лежат веса",
 }
+LOG_HEADERS = (
+    "Дата / Время",
+    "Run ID",
+    "Модель / Архитектура",
+    "Tier",
+    "Backbone",
+    "Адаптеры / CrossView",
+    "Вход",
+    "Источники",
+    "Шаги (Best / Stop / Max)",
+    "Время обучения (мин)",
+    "COMPILED Mean (°)",
+    "COMPILED Median (°)",
+    "COMPILED P95 (°)",
+    "COMPILED R²",
+    "EVE Mean (°)",
+    "EVE Median (°)",
+    "MPII Mean (°)",
+    "Columbia Mean (°)",
+    "Synth Mean (°)",
+    "Best Val Macro (°)",
+    "Best Val EVE (°)",
+    "GPU Инф. (мс)",
+    "FPS (окон/с)",
+    "VRAM Инф. (МБ)",
+    "Train RAM / VRAM пик (МБ)",
+    "Параметры (Train / Total)",
+    "Гиперпараметры",
+    "Обновил BEST?",
+    "Описание эксперимента, что изменилось и куда двигаться",
+)
 TIER2_SHEET_NAMES = {
     "EyeNet-GRU": "EyeNet-GRU (ResNet-18 + GRU)",
     "ST-Gaze": "ST-Gaze (без SCPT)",
@@ -440,6 +474,8 @@ def _read_speed_metrics(run_dir: Path) -> dict[str, float]:
     out: dict[str, float] = {}
     if "mean_ms_per_32_frame_window" in row and math.isfinite(float(row["mean_ms_per_32_frame_window"])):
         out["gpu_ms"] = float(row["mean_ms_per_32_frame_window"])
+    if "windows_per_second" in row and math.isfinite(float(row["windows_per_second"])):
+        out["fps"] = float(row["windows_per_second"])
     if "peak_gpu_memory_bytes" in row and float(row["peak_gpu_memory_bytes"]) > 0:
         out["vram_mb"] = float(row["peak_gpu_memory_bytes"]) / (1024.0 * 1024.0)
     return out
@@ -457,6 +493,409 @@ def _parse_numeric_cell(text: str) -> float:
     return float(str(text).strip().rstrip("°").replace(",", "."))
 
 
+def should_update_best_row(
+    existing_mean_text: str,
+    new_mean_deg: float,
+    *,
+    force: bool = False,
+) -> bool:
+    """Return True only when BEST row is empty/non-numeric or new_mean_deg strictly improves it."""
+    if force:
+        return True
+    cleaned = str(existing_mean_text or "").strip()
+    if not cleaned or cleaned in ("—", "-", "N/A"):
+        return True
+    try:
+        current = _parse_numeric_cell(cleaned)
+    except ValueError:
+        return True
+    if not math.isfinite(current):
+        return True
+    return float(new_mean_deg) < current - 1e-9
+
+
+def _parse_train_log_telemetry(run_dir: Path) -> dict[str, object]:
+    """Extract duration, peak RAM/VRAM, parameter counts, and EVE cap strictly from run logs."""
+    log_dir = run_dir / "logs"
+    log_files = sorted(log_dir.glob("*.log")) if log_dir.is_dir() else []
+    if not log_files:
+        log_files = sorted(run_dir.glob("*.log"))
+    out: dict[str, object] = {}
+    if not log_files:
+        return out
+
+    timestamps: list[datetime] = []
+    peak_ram = 0
+    peak_vram_alloc = 0
+    peak_vram_res = 0
+    total_params: int | None = None
+    trainable_params: int | None = None
+    eve_cap: str | None = None
+
+    ts_re = re.compile(r"\[(\d{4}:\d{2}:\d{2}:\d{2}:\d{2}:\d{2})\]")
+    ram_re = re.compile(r"\[ram=(\d+)\s+bytes\]")
+    va_re = re.compile(r"\[vram_peak_allocated=(\d+)\s+bytes\]")
+    vr_re = re.compile(r"\[vram_peak_reserved=(\d+)\s+bytes\]")
+    param_re = re.compile(r"total_params=(\d+)\s+trainable_params=(\d+)")
+    cap_re = re.compile(r"subject_balanced_video_cap\s+source=EVE\s+full=(\d+)\s+capped=(\d+)")
+
+    for lf in log_files:
+        for line in lf.read_text(encoding="utf-8", errors="replace").splitlines():
+            m_ts = ts_re.search(line)
+            if m_ts:
+                try:
+                    timestamps.append(datetime.strptime(m_ts.group(1), "%Y:%m:%d:%H:%M:%S"))
+                except ValueError:
+                    pass
+            m_ram = ram_re.search(line)
+            if m_ram:
+                peak_ram = max(peak_ram, int(m_ram.group(1)))
+            m_va = va_re.search(line)
+            if m_va:
+                peak_vram_alloc = max(peak_vram_alloc, int(m_va.group(1)))
+            m_vr = vr_re.search(line)
+            if m_vr:
+                peak_vram_res = max(peak_vram_res, int(m_vr.group(1)))
+            m_p = param_re.search(line)
+            if m_p:
+                total_params = int(m_p.group(1))
+                trainable_params = int(m_p.group(2))
+            m_c = cap_re.search(line)
+            if m_c:
+                eve_cap = f"{m_c.group(2)}/{m_c.group(1)}"
+
+    # Sum only contiguous active intervals (gap <= 20 min) so later --eval-only runs do not inflate training duration
+    if len(timestamps) >= 2:
+        timestamps.sort()
+        active_sec = 0.0
+        for prev_ts, cur_ts in zip(timestamps, timestamps[1:]):
+            dt_sec = (cur_ts - prev_ts).total_seconds()
+            if 0.0 <= dt_sec <= 1200.0:
+                active_sec += dt_sec
+        out["duration_min"] = active_sec / 60.0
+    if peak_ram > 0:
+        out["peak_ram_mb"] = peak_ram / (1024.0 * 1024.0)
+    if peak_vram_alloc > 0:
+        out["peak_vram_alloc_mb"] = peak_vram_alloc / (1024.0 * 1024.0)
+    if peak_vram_res > 0:
+        out["peak_vram_reserved_mb"] = peak_vram_res / (1024.0 * 1024.0)
+    if total_params is not None:
+        out["total_params"] = total_params
+    if trainable_params is not None:
+        out["trainable_params"] = trainable_params
+    if eve_cap is not None:
+        out["eve_cap"] = eve_cap
+    return out
+
+
+def _fmt_deg(val: float | None) -> str:
+    if val is None or not math.isfinite(float(val)):
+        return "—"
+    return f"{float(val):.2f}°"
+
+
+def _fmt_num(val: float | None, digits: int = 2) -> str:
+    if val is None or not math.isfinite(float(val)):
+        return "—"
+    return f"{float(val):.{digits}f}"
+
+
+def _format_param_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def extract_run_log_record(
+    run_dir: str | Path,
+    *,
+    best_updated: bool | None = None,
+    experiment_note: str | None = None,
+    next_step_note: str | None = None,
+) -> dict[str, str]:
+    """Build a complete LOG-tab dictionary strictly from verified CSV/JSON/log artifacts on disk."""
+    run_dir = Path(run_dir)
+    config = json.loads((run_dir / "training_config.json").read_text(encoding="utf-8"))
+    manifest_path = run_dir / "evaluation_complete.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    spec = resolve_sheet_row_spec(config)
+    speed = _read_speed_metrics(run_dir)
+    log_tel = _parse_train_log_telemetry(run_dir)
+
+    created_raw = str(manifest.get("created_at") or "").strip()
+    if created_raw:
+        created_fmt = created_raw.replace("T", " ")[:19]
+    else:
+        created_fmt = datetime.fromtimestamp((run_dir / "training_config.json").stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+
+    tier = int(config.get("tier", -1))
+    backbone = str(config.get("selected_backbone") or "—")
+    adapter_parts: list[str] = []
+    if config.get("adapter_mode"):
+        adapter_parts.append(f"adapter={config['adapter_mode']}")
+    if tier == 2 and config.get("lora_rank"):
+        adapter_parts.append(f"LoRA r={config['lora_rank']}")
+    cv_place = str(config.get("cross_view_placement") or "none")
+    if cv_place != "none":
+        adapter_parts.append(
+            f"CV-{config.get('cross_view_fusion_type', 'mlp')} {cv_place} d={config.get('cross_view_adapter_dim', 64)}"
+        )
+    else:
+        adapter_parts.append("без CV")
+
+    sources_list = sorted((config.get("source_mix") or {}).keys())
+    src_short = {"EVE": "EVE", "MPIIFACEGAZE": "MPII", "COLUMBIAGAZE": "COL", "SYNTHETIC_OWN_VIDEO": "SYNTH"}
+    sources_str = "+".join(src_short.get(s, s) for s in sources_list) if sources_list else "—"
+
+    max_steps = int(config.get("train_steps_per_epoch", 0)) * int(config.get("epochs", 1))
+    stop_step = manifest.get("completed_steps")
+    best_step = manifest.get("best_step")
+    early_stopped = manifest.get("early_stopped")
+
+    best_val_macro: float | None = None
+    best_val_eve: float | None = None
+    es_path = run_dir / "early_stopping_history.csv"
+    if es_path.is_file():
+        es_df = pd.read_csv(es_path)
+        if not es_df.empty and "macro_val_mean_deg" in es_df.columns:
+            idx_min = int(es_df["macro_val_mean_deg"].idxmin())
+            best_row = es_df.iloc[idx_min]
+            best_val_macro = float(best_row["macro_val_mean_deg"])
+            if "global_step" in es_df.columns and best_step is None:
+                best_step = int(best_row["global_step"])
+            if "val_eve_deg" in es_df.columns and pd.notna(best_row["val_eve_deg"]):
+                best_val_eve = float(best_row["val_eve_deg"])
+
+    steps_str = f"{best_step if best_step is not None else '—'} / {stop_step if stop_step is not None else '—'} / {max_steps}"
+    if early_stopped is True:
+        steps_str += " (ES)"
+    elif early_stopped is False:
+        steps_str += " (max)"
+
+    # Per-dataset and compiled metrics from CSVs only
+    compiled_mean = compiled_med = compiled_p95 = compiled_r2 = None
+    per_src_mean: dict[str, float] = {}
+    eve_med: float | None = None
+
+    compiled_sum_path = run_dir / "test_summary_compiled_balanced.csv"
+    if compiled_sum_path.is_file():
+        cdf = pd.read_csv(compiled_sum_path)
+        sel = cdf[cdf["source"].eq(COMPILED_TEST_SOURCE)]
+        if len(sel) == 1:
+            r0 = sel.iloc[0]
+            compiled_mean = float(r0["mean_angular_error_deg"])
+            compiled_med = float(r0["median_angular_error_deg"])
+            if "p95_angular_error_deg" in r0 and pd.notna(r0["p95_angular_error_deg"]):
+                compiled_p95 = float(r0["p95_angular_error_deg"])
+            compiled_r2 = float(r0["r2_gaze_vector_mean"])
+
+    test_sum_path = run_dir / "test_summary.csv"
+    if test_sum_path.is_file():
+        tdf = pd.read_csv(test_sum_path)
+        for _, trow in tdf.iterrows():
+            src_name = str(trow.get("source", ""))
+            if src_name.startswith("test:"):
+                clean_src = src_name.split(":", 1)[1]
+                per_src_mean[clean_src] = float(trow["mean_angular_error_deg"])
+                if clean_src == "EVE":
+                    eve_med = float(trow["median_angular_error_deg"])
+
+    # Fallback: derive per-source means directly from test_compiled_balanced.csv if test_summary.csv is absent
+    compiled_pred_path = run_dir / "test_compiled_balanced.csv"
+    if not per_src_mean and compiled_pred_path.is_file():
+        pdf = pd.read_csv(compiled_pred_path)
+        if "source" in pdf.columns and "error_deg" in pdf.columns:
+            for src_val, grp in pdf.groupby("source"):
+                per_src_mean[str(src_val)] = float(grp["error_deg"].mean())
+                if str(src_val) == "EVE":
+                    eve_med = float(grp["error_deg"].median())
+
+    if "peak_ram_mb" in log_tel or "peak_vram_alloc_mb" in log_tel:
+        ram_s = f"{log_tel['peak_ram_mb']:.0f}" if "peak_ram_mb" in log_tel else "—"
+        vram_a = f"{log_tel['peak_vram_alloc_mb']:.0f}" if "peak_vram_alloc_mb" in log_tel else "—"
+        vram_r = f" (res {log_tel['peak_vram_reserved_mb']:.0f})" if "peak_vram_reserved_mb" in log_tel else ""
+        res_str = f"RAM {ram_s} / VRAM {vram_a}{vram_r}"
+    else:
+        res_str = "—"
+
+    if "trainable_params" in log_tel and "total_params" in log_tel:
+        tr_p = int(log_tel["trainable_params"])
+        tot_p = int(log_tel["total_params"])
+        pct = 100.0 * tr_p / max(1, tot_p)
+        params_str = f"{_format_param_count(tr_p)} / {_format_param_count(tot_p)} ({pct:.2f}%)"
+    else:
+        params_str = "—"
+
+    hp_parts = [
+        f"lr={config.get('learning_rate', '—')}",
+        f"bs={config.get('effective_batch_size', '—')}",
+        f"T={config.get('window_length', '—')}",
+        f"es_pat={config.get('early_stopping_patience', '—')}",
+    ]
+    if "eve_cap" in log_tel:
+        hp_parts.append(f"eve_win={log_tel['eve_cap']}")
+    if config.get("perspective_normalization"):
+        hp_parts.append("W=v2")
+    hp_str = ", ".join(hp_parts)
+
+    # Factual narrative note derived from config & measured metrics unless caller passed custom notes
+    if experiment_note is None:
+        parts = [f"Прогон {spec['model_name']} на смеси {sources_str}."]
+        if "SYNTHETIC_OWN_VIDEO" in (config.get("excluded_sources") or []):
+            parts.append("Без SYNTHETIC_OWN_VIDEO (исключён из-за бага рендера UE5) + геометрия W v2_rigid_contour_foreshort.")
+        elif "SYNTHETIC_OWN_VIDEO" in sources_list:
+            parts.append("Старая смесь с багованным SYNTHETIC_OWN_VIDEO (до исключения/фикса UE5).")
+        if early_stopped is True:
+            parts.append(f"Сошёлся по Early Stopping (best@{best_step}, stop@{stop_step}).")
+        elif early_stopped is False:
+            parts.append(f"Дошёл до потолка {stop_step} шагов без срабатывания Early Stopping.")
+        experiment_note = " ".join(parts)
+
+    if next_step_note is None:
+        hints: list[str] = []
+        eve_test = per_src_mean.get("EVE")
+        if early_stopped is False:
+            hints.append("Продолжить обучение с чекпоинта до Early Stopping (модель ещё улучшалась).")
+        if best_val_eve is not None and eve_test is not None and (eve_test - best_val_eve) > 2.5:
+            hints.append(
+                f"Заметен перекос EVE val={best_val_eve:.2f}° vs test={eve_test:.2f}°: расширить лимит train-окон EVE (с 2340 до 8000–12000)."
+            )
+        if cv_place == "none" and tier == 2:
+            hints.append("Сравнить с CrossViewFusionAdapter (after_gru d=64/128) и схемами смешивания T=2 / Group DRO.")
+        if not hints:
+            hints.append("Зафиксирован эталон; далее проверить схемы смешивания T=2 / Curriculum / Group DRO и перерендеренный SYNTH.")
+        next_step_note = " ".join(hints)
+
+    full_note = f"{experiment_note} | Далее: {next_step_note}".replace("\t", " ").replace("\n", " ")
+
+    best_flag = "—" if best_updated is None else ("да" if best_updated else "нет (хуже лучшего)")
+
+    return {
+        "Дата / Время": created_fmt,
+        "Run ID": run_dir.name,
+        "Модель / Архитектура": spec["model_name"],
+        "Tier": f"Tier {tier}",
+        "Backbone": backbone,
+        "Адаптеры / CrossView": "; ".join(adapter_parts),
+        "Вход": spec["input"],
+        "Источники": sources_str,
+        "Шаги (Best / Stop / Max)": steps_str,
+        "Время обучения (мин)": _fmt_num(log_tel.get("duration_min"), 1),
+        "COMPILED Mean (°)": _fmt_deg(compiled_mean),
+        "COMPILED Median (°)": _fmt_deg(compiled_med),
+        "COMPILED P95 (°)": _fmt_deg(compiled_p95),
+        "COMPILED R²": _fmt_num(compiled_r2, 3),
+        "EVE Mean (°)": _fmt_deg(per_src_mean.get("EVE")),
+        "EVE Median (°)": _fmt_deg(eve_med),
+        "MPII Mean (°)": _fmt_deg(per_src_mean.get("MPIIFACEGAZE")),
+        "Columbia Mean (°)": _fmt_deg(per_src_mean.get("COLUMBIAGAZE")),
+        "Synth Mean (°)": _fmt_deg(per_src_mean.get("SYNTHETIC_OWN_VIDEO")),
+        "Best Val Macro (°)": _fmt_deg(best_val_macro),
+        "Best Val EVE (°)": _fmt_deg(best_val_eve),
+        "GPU Инф. (мс)": _fmt_num(speed.get("gpu_ms"), 2),
+        "FPS (окон/с)": _fmt_num(speed.get("fps"), 1),
+        "VRAM Инф. (МБ)": _fmt_num(speed.get("vram_mb"), 1),
+        "Train RAM / VRAM пик (МБ)": res_str,
+        "Параметры (Train / Total)": params_str,
+        "Гиперпараметры": hp_str,
+        "Обновил BEST?": best_flag,
+        "Описание эксперимента, что изменилось и куда двигаться": full_note,
+    }
+
+
+def build_log_row_values(record: dict[str, str]) -> list[str]:
+    """Order a LOG record dictionary into the exact LOG_HEADERS column sequence."""
+    return [str(record.get(col, "—")).replace("\t", " ").replace("\r", " ").replace("\n", " ") for col in LOG_HEADERS]
+
+
+def append_log_rows_via_browser(
+    rows_to_append: list[list[str]],
+    *,
+    sheet_id: str = SHEET_ID,
+    log_gid: int = LOG_SHEET_GID,
+) -> dict[str, object]:
+    """Append chronological rows to the LOG tab via headless Chrome TSV paste with read-back check."""
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.keys import Keys
+
+    existing = read_public_sheet(sheet_id, log_gid)
+    has_header = bool(existing and any(c.strip() for c in existing[0]))
+    existing_run_ids: set[str] = set()
+    if has_header:
+        run_id_col = existing[0].index("Run ID") if "Run ID" in existing[0] else 1
+        for r in existing[1:]:
+            if len(r) > run_id_col and r[run_id_col].strip():
+                existing_run_ids.add(r[run_id_col].strip())
+
+    # Deduplicate by Run ID (column 1) and keep chronological order by column 0
+    fresh_rows = [r for r in rows_to_append if len(r) > 1 and r[1].strip() not in existing_run_ids]
+    fresh_rows.sort(key=lambda r: r[0])
+    if not fresh_rows and has_header:
+        return {"action": "skip_duplicate", "appended": 0, "log_gid": log_gid}
+
+    payload_rows = ([list(LOG_HEADERS)] + fresh_rows) if not has_header else fresh_rows
+    start_row = 1 if not has_header else (len([r for r in existing if any(c.strip() for c in r)]) + 1)
+    tsv_text = "\n".join("\t".join(str(cell) for cell in row) for row in payload_rows)
+
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid={log_gid}#gid={log_gid}"
+    opts = Options()
+    opts.add_argument("--headless=new")
+    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--no-proxy-server")
+    opts.add_experimental_option(
+        "prefs",
+        {"profile.content_settings.exceptions.clipboard": {"[*.]google.com,*": {"setting": 1}}},
+    )
+    driver = webdriver.Chrome(options=opts)
+    try:
+        driver.execute_cdp_cmd(
+            "Browser.grantPermissions",
+            {"permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"], "origin": "https://docs.google.com"},
+        )
+        driver.get(url)
+        time.sleep(8)
+
+        name_box = driver.find_element(By.ID, "t-name-box")
+        name_box.click()
+        name_box.clear()
+        name_box.send_keys(f"A{start_row}")
+        name_box.send_keys(Keys.ENTER)
+        time.sleep(0.5)
+        driver.execute_script("navigator.clipboard.writeText(arguments[0]);", tsv_text)
+        time.sleep(0.3)
+        driver.execute_cdp_cmd(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "modifiers": 2, "windowsVirtualKeyCode": 86, "key": "v", "code": "KeyV"},
+        )
+        driver.execute_cdp_cmd(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "modifiers": 2, "windowsVirtualKeyCode": 86, "key": "v", "code": "KeyV"},
+        )
+        time.sleep(6)
+    finally:
+        driver.quit()
+
+    after = read_public_sheet(sheet_id, log_gid)
+    if not after or after[0][:3] != list(LOG_HEADERS[:3]):
+        raise RuntimeError("LOG tab read-back verification failed: header mismatch")
+    after_ids = {r[1].strip() for r in after[1:] if len(r) > 1 and r[1].strip()}
+    missing_ids = [r[1] for r in fresh_rows if r[1].strip() not in after_ids]
+    if missing_ids:
+        raise RuntimeError(f"LOG tab read-back verification missing Run IDs: {missing_ids}")
+    return {
+        "action": "init_and_append" if not has_header else "append",
+        "start_row": start_row,
+        "appended": len(fresh_rows),
+        "total_log_rows": len(after) - 1,
+        "log_gid": log_gid,
+    }
+
+
 def _publish_via_browser(
     *,
     sheet_id: str,
@@ -465,6 +904,8 @@ def _publish_via_browser(
     spec: dict[str, str],
     values: dict[str, float],
     speed_values: dict[str, float],
+    update_best_only_if_improved: bool = True,
+    force_best_update: bool = False,
 ) -> tuple[str, int, dict[str, str], int]:
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options
@@ -475,6 +916,19 @@ def _publish_via_browser(
     row_num, cols = find_model_row(first, target_model)
     header = first[0]
     extra_cols = {k: header.index(title) for k, title in EXTRA_HEADERS.items() if title in header}
+
+    if row_num is not None:
+        row_list = first[row_num - 1]
+        old_values = {
+            k: (row_list[cols[k]] if len(row_list) > cols[k] else "")
+            for k in ("mean", "median", "r2")
+        }
+        if update_best_only_if_improved and not should_update_best_row(
+            old_values["mean"], values["mean"], force=force_best_update
+        ):
+            return "kept_existing_best", row_num, old_values, 0
+    else:
+        old_values = {k: "" for k in ("mean", "median", "r2")}
 
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid={sheet_gid}#gid={sheet_gid}"
     opts = Options()
@@ -517,7 +971,6 @@ def _publish_via_browser(
         if row_num is None:
             row_num = len(first) + 1
             action = "append"
-            old_values = {k: "" for k in ("mean", "median", "r2")}
             if "applicability" in extra_cols:
                 write_cell(f"{col_letter(extra_cols['applicability'])}{row_num}", "да")
             write_cell(f"{col_letter(cols['model'])}{row_num}", target_model)
@@ -525,20 +978,15 @@ def _publish_via_browser(
             cells_written = 2 + int("applicability" in extra_cols)
         else:
             action = "update"
-            row_list = first[row_num - 1]
-            old_values = {
-                k: (row_list[cols[k]] if len(row_list) > cols[k] else "")
-                for k in ("mean", "median", "r2")
-            }
             write_cell(f"{col_letter(cols['input'])}{row_num}", spec["input"])
             cells_written = 1
 
         for key in ("mean", "median", "r2"):
             write_cell(f"{col_letter(cols[key])}{row_num}", _format_cell_display(key, values[key]))
             cells_written += 1
-        for key, val in speed_values.items():
-            if key in extra_cols:
-                write_cell(f"{col_letter(extra_cols[key])}{row_num}", _format_cell_display(key, val))
+        for key in ("gpu_ms", "vram_mb"):
+            if key in speed_values and key in extra_cols:
+                write_cell(f"{col_letter(extra_cols[key])}{row_num}", _format_cell_display(key, speed_values[key]))
                 cells_written += 1
 
         time.sleep(4)
@@ -564,9 +1012,14 @@ def publish_metrics(
     *,
     sheet_id: str = SHEET_ID,
     sheet_gid: int = SHEET_GID,
+    log_gid: int | None = LOG_SHEET_GID,
     credentials_env: str = CREDENTIALS_ENV,
+    update_best_only_if_improved: bool = True,
+    force_best_update: bool = False,
+    experiment_note: str | None = None,
+    next_step_note: str | None = None,
 ) -> dict[str, object]:
-    """Verify run metrics and write them programmatically via Sheets API v4 or browser fallback."""
+    """Verify run metrics, update BEST tab only on improvement, and log every run to LOG tab."""
     run_dir = Path(run_dir)
     values, manifest, spec = prepare_metrics(run_dir, model_name=model_name)
     speed_values = _read_speed_metrics(run_dir)
@@ -581,6 +1034,8 @@ def publish_metrics(
             spec=spec,
             values=values,
             speed_values=speed_values,
+            update_best_only_if_improved=update_best_only_if_improved,
+            force_best_update=force_best_update,
         )
         transport = "chrome_selenium"
     else:
@@ -621,9 +1076,9 @@ def publish_metrics(
             new_row[cols["mean"]] = values["mean"]
             new_row[cols["median"]] = values["median"]
             new_row[cols["r2"]] = values["r2"]
-            for key, val in speed_values.items():
-                if key in extra_cols:
-                    new_row[extra_cols[key]] = round(val, 2)
+            for key in ("gpu_ms", "vram_mb"):
+                if key in speed_values and key in extra_cols:
+                    new_row[extra_cols[key]] = round(speed_values[key], 2)
             append_resp = api.values().append(
                 spreadsheetId=sheet_id,
                 range=f"{quoted}!A1",
@@ -642,40 +1097,63 @@ def publish_metrics(
             old_values = {k: existing_cell(first, row_num, cols[k]) for k in ("mean", "median", "r2")}
             if any(existing_cell(second, row_num, cols[k]) != old_values[k] for k in old_values):
                 raise RuntimeError("Target row changed concurrently during pre-write check")
-            batch_data = [
-                {"range": f"{quoted}!{col_letter(cols[k])}{row_num}", "values": [[values[k]]]}
-                for k in ("mean", "median", "r2")
-            ]
-            for key, val in speed_values.items():
-                if key in extra_cols:
-                    batch_data.append(
-                        {"range": f"{quoted}!{col_letter(extra_cols[key])}{row_num}", "values": [[round(val, 2)]]}
-                    )
-            update_resp = api.values().batchUpdate(
-                spreadsheetId=sheet_id,
-                body={"valueInputOption": "RAW", "data": batch_data},
-            ).execute()
-            updated_cells = update_resp.get("totalUpdatedCells", 0)
-            action = "update"
+            if update_best_only_if_improved and not should_update_best_row(
+                old_values["mean"], values["mean"], force=force_best_update
+            ):
+                updated_cells = 0
+                action = "kept_existing_best"
+            else:
+                batch_data = [
+                    {"range": f"{quoted}!{col_letter(cols[k])}{row_num}", "values": [[values[k]]]}
+                    for k in ("mean", "median", "r2")
+                ]
+                for key in ("gpu_ms", "vram_mb"):
+                    if key in speed_values and key in extra_cols:
+                        batch_data.append(
+                            {"range": f"{quoted}!{col_letter(extra_cols[key])}{row_num}", "values": [[round(speed_values[key], 2)]]}
+                        )
+                update_resp = api.values().batchUpdate(
+                    spreadsheetId=sheet_id,
+                    body={"valueInputOption": "RAW", "data": batch_data},
+                ).execute()
+                updated_cells = update_resp.get("totalUpdatedCells", 0)
+                action = "update"
 
-        check_ranges = [f"{quoted}!{col_letter(cols[k])}{row_num}" for k in ("mean", "median", "r2")]
-        check = api.values().batchGet(
-            spreadsheetId=sheet_id,
-            ranges=check_ranges,
-            valueRenderOption="UNFORMATTED_VALUE",
-        ).execute()
-        actual = [float(item["values"][0][0]) for item in check["valueRanges"]]
-        if any(
-            not math.isclose(actual[idx], values[k], rel_tol=1e-10, abs_tol=1e-10)
-            for idx, k in enumerate(("mean", "median", "r2"))
-        ):
-            raise RuntimeError("Read-back verification failed after Google Sheets write")
+        if action != "kept_existing_best":
+            check_ranges = [f"{quoted}!{col_letter(cols[k])}{row_num}" for k in ("mean", "median", "r2")]
+            check = api.values().batchGet(
+                spreadsheetId=sheet_id,
+                ranges=check_ranges,
+                valueRenderOption="UNFORMATTED_VALUE",
+            ).execute()
+            actual = [float(item["values"][0][0]) for item in check["valueRanges"]]
+            if any(
+                not math.isclose(actual[idx], values[k], rel_tol=1e-10, abs_tol=1e-10)
+                for idx, k in enumerate(("mean", "median", "r2"))
+            ):
+                raise RuntimeError("Read-back verification failed after Google Sheets write")
         transport = "sheets_api_v4"
+
+    best_updated = action in ("append", "update")
+    log_receipt: dict[str, object] | None = None
+    if log_gid is not None and not cred_path:
+        log_record = extract_run_log_record(
+            run_dir,
+            best_updated=best_updated,
+            experiment_note=experiment_note,
+            next_step_note=next_step_note,
+        )
+        log_receipt = append_log_rows_via_browser(
+            [build_log_row_values(log_record)],
+            sheet_id=sheet_id,
+            log_gid=log_gid,
+        )
 
     receipt = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "transport": transport,
         "action": action,
+        "best_updated": best_updated,
         "model": target_model,
         "sheet_id": sheet_id,
         "gid": sheet_gid,
@@ -684,6 +1162,7 @@ def publish_metrics(
         "new": {**values, **speed_values},
         "summary_sha256": manifest["summary_sha256"],
         "updated_cells": updated_cells,
+        "log_receipt": log_receipt,
         "verification": "passed",
     }
     receipt_dir = run_dir / "sheet_update_receipts"
