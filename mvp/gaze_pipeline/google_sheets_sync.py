@@ -736,6 +736,9 @@ def extract_run_log_record(
     ]
     if "eve_cap" in log_tel:
         hp_parts.append(f"eve_win={log_tel['eve_cap']}")
+    mix_temp = float(config.get("mix_temperature") or 0.0)
+    if mix_temp > 0.0:
+        hp_parts.append(f"mix_T={mix_temp:g}")
     if config.get("perspective_normalization"):
         hp_parts.append("W=v2")
     hp_str = ", ".join(hp_parts)

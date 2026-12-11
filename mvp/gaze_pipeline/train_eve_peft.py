@@ -54,6 +54,25 @@ DEFAULT_SOURCE_MIX = {
 EXCLUDED_SOURCES = ("GAZE360", "RTGENE", "SYNTHETIC_OWN_STILL")
 
 
+def compute_source_mix(dataset_sizes: dict[str, int], temperature: float = 0.0) -> dict[str, float]:
+    """Compute source sampling probabilities: uniform (temperature <= 0) or p_i proportional to N_i^(1/T)."""
+    if not dataset_sizes:
+        raise ValueError("dataset_sizes must be non-empty")
+    if temperature < 0.0 or not math.isfinite(temperature):
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    if temperature == 0.0:
+        weight = 1.0 / len(dataset_sizes)
+        return {name: weight for name in dataset_sizes}
+    # Temperature-scaled sampling (Arivazhagan et al., 2019): p_i = N_i^(1/T) / sum_j N_j^(1/T).
+    raw_weights = {}
+    for name, size in dataset_sizes.items():
+        if int(size) < 1:
+            raise ValueError(f"dataset size for {name!r} must be >= 1, got {size!r}")
+        raw_weights[name] = float(int(size)) ** (1.0 / float(temperature))
+    total = sum(raw_weights.values())
+    return {name: val / total for name, val in raw_weights.items()}
+
+
 def resolve_eve_zip_path(data_dir: Path | None = None) -> Path:
     """Prefer directly attached USB/SATA SSD on I:\\ and fall back to network share if needed."""
     candidates = [
@@ -958,6 +977,7 @@ def main():
     parser.add_argument("--no-perspective-normalization", action="store_true")
     parser.add_argument("--exclude-sources", default="", help="Comma-separated dataset names to exclude (e.g. SYNTHETIC_OWN_VIDEO)")
     parser.add_argument("--max-video-train-windows", type=int, default=0, help="Optional subject-balanced cap on video train windows per source (0 = full)")
+    parser.add_argument("--mix-temperature", type=float, default=0.0, help="Dataset mixing temperature T (0 = uniform 1/K; >0 = p_i proportional to N_i^(1/T))")
     parser.add_argument("--publish-sheets", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Run a 1-epoch 6-step smoke pipeline check")
     args = parser.parse_args()
@@ -1125,6 +1145,7 @@ def main():
     )
     speed_df.to_csv(run_dir / "model_forward_speed.csv", index=False, encoding="utf-8-sig")
 
+    raw_train_sizes = {name: len(ds) for name, ds in train_datasets.items()}
     if args.max_video_train_windows > 0:
         for vname in ("EVE", "SYNTHETIC_OWN_VIDEO"):
             if vname in train_datasets and len(train_datasets[vname]) > args.max_video_train_windows:
@@ -1171,7 +1192,7 @@ def main():
             pin_memory=(device.type == "cuda"),
         )
 
-    active_source_mix = {name: 1.0 / len(train_datasets) for name in train_datasets}
+    active_source_mix = compute_source_mix(raw_train_sizes, temperature=float(args.mix_temperature))
     _, source_updates = build_source_schedule(active_source_mix, args.steps, args.seed)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
 
@@ -1229,6 +1250,7 @@ def main():
         "train_steps_per_epoch": args.steps,
         "epochs": args.epochs,
         "learning_rate": args.lr,
+        "mix_temperature": float(args.mix_temperature),
         "source_mix": active_source_mix,
         "source_updates_per_epoch": source_updates,
         "sampler_policy": "subject_balanced_round_robin",
